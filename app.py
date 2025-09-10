@@ -39,5 +39,42 @@ def create_member():
     # Retourner le membre créé avec le statut HTTP 201 (Created)
     return jsonify(new_member), 201
 
+# Endpoint pour récupérer UN SEUL membre par son ID
+@app.route('/api/members/<int:member_id>', methods=['GET'])
+def get_member(member_id):
+    member = next((m for m in members if m['id'] == member_id), None)
+    if member is None:
+        return jsonify({'error': 'Membre non trouvé'}), 404
+    return jsonify(member)
+
+# Endpoint pour METTRE À JOUR un membre
+@app.route('/api/members/<int:member_id>', methods=['PUT'])
+def update_member(member_id):
+    member = next((m for m in members if m['id'] == member_id), None)
+    if member is None:
+        return jsonify({'error': 'Membre non trouvé'}), 404
+    
+    data = request.get_json()
+    # Met à jour les champs du membre avec les nouvelles données
+    member['nom'] = data.get('nom', member['nom'])
+    member['code'] = data.get('code', member['code'])
+    member['ip_simulee'] = data.get('ip_simulee', member['ip_simulee'])
+    
+    return jsonify(member)
+
+# Endpoint pour SUPPRIMER un membre
+@app.route('/api/members/<int:member_id>', methods=['DELETE'])
+def delete_member(member_id):
+    global members
+    member = next((m for m in members if m['id'] == member_id), None)
+    if member is None:
+        return jsonify({'error': 'Membre non trouvé'}), 404
+    
+    # Recrée la liste sans le membre à supprimer
+    members = [m for m in members if m['id'] != member_id]
+    
+    return jsonify({'success': 'Membre supprimé'})
+
+
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=True)
