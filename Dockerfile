@@ -1,18 +1,16 @@
-# Utiliser une image Python officielle
 FROM python:3.10-slim
 
-# Définir le répertoire de travail dans le conteneur
 WORKDIR /app
 
-# Copier le fichier des dépendances et les installer
 COPY requirements.txt requirements.txt
 RUN pip install -r requirements.txt
 
-# Copier le reste du code de l'application
 COPY . .
 
-# Exposer le port que l'application utilise
+# Indiquer à Flask où se trouve notre application
+ENV FLASK_APP=run:app
+
 EXPOSE 5000
 
-# La commande pour lancer l'application
+# Lancer l'application avec la commande "flask run"
 CMD ["flask", "run", "--host=0.0.0.0"]
