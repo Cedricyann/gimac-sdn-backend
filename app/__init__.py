@@ -1,9 +1,11 @@
 import os
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
+from flask_migrate import Migrate
 
 # Initialiser l'extension de base de données
 db = SQLAlchemy()
+migrate = Migrate()
 
 def create_app():
     """Crée et configure une instance de l'application Flask."""
@@ -16,6 +18,7 @@ def create_app():
 
     # Initialiser l'extension avec l'application
     db.init_app(app)
+    migrate.init_app(app, db)
 
     # Importer et enregistrer les routes (endpoints)
     from .routes import api_bp
