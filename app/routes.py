@@ -46,3 +46,60 @@ def delete_member(member_id):
     db.session.delete(member)
     db.session.commit()
     return jsonify({'success': 'Membre supprimé'})
+
+@api_bp.route('/policies', methods=['POST'])
+def create_policy():
+    data = request.get_json()
+    if not data or 'nom' not in data:
+        return jsonify({'error': 'Le nom de la politique est requis'}), 400
+
+    new_policy = SecurityPolicy(nom=data['nom'])
+    db.session.add(new_policy)
+    db.session.commit()
+    return jsonify(new_policy.to_dict()), 201
+
+@api_bp.route('/policies', methods=['GET'])
+def get_policies():
+    policies = SecurityPolicy.query.all()
+    return jsonify([policy.to_dict() for policy in policies])
+
+@api_bp.route('/tunnels', methods=['POST'])
+def create_tunnel():
+    data = request.get_json()
+    if not data or 'nom' not in data or 'src_ip' not in data or 'dst_ip' not in data:
+        return jsonify({'error': 'Les champs nom, src_ip et dst_ip sont requis'}), 400
+
+    new_tunnel = VpnTunnel(
+        nom=data['nom'],
+        src_ip=data['src_ip'],
+        dst_ip=data['dst_ip'],
+        policy_id=data.get('policy_id') # Optionnel
+    )
+    db.session.add(new_tunnel)
+    db.session.commit()
+    return jsonify(new_tunnel.to_dict()), 201
+
+@api_bp.route('/tunnels', methods=['GET'])
+def get_tunnels():
+    tunnels = VpnTunnel.query.all()
+    return jsonify([tunnel.to_dict() for tunnel in tunnels])
+
+@api_bp.route('/tunnels/<int:tunnel_id>', methods=['PUT'])
+def update_tunnel(tunnel_id):
+    tunnel = db.get_or_404(VpnTunnel, tunnel_id)
+    data = request.get_json()
+
+    # Mettre à jour les champs si fournis dans la requête
+    tunnel.nom = data.get('nom', tunnel.nom)
+    tunnel.status = data.get('status', tunnel.status)
+    tunnel.policy_id = data.get('policy_id', tunnel.policy_id)
+
+    db.session.commit()
+    return jsonify(tunnel.to_dict())
+
+@api_bp.route('/tunnels/<int:tunnel_id>', methods=['DELETE'])
+def delete_tunnel(tunnel_id):
+    tunnel = db.get_or_404(VpnTunnel, tunnel_id)
+    db.session.delete(tunnel)
+    db.session.commit()
+    return jsonify({'success': 'Tunnel supprimé'})
