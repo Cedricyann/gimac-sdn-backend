@@ -25,10 +25,10 @@ def create_app():
     app.register_blueprint(api_bp)
 
     # Enregistrer la commande CLI pour créer la BDD
-    @app.cli.command("create-db")
-    def create_db_command():
-        """Crée les tables de la base de données."""
-        db.create_all()
-        print("Base de données initialisée !")
+   # @app.cli.command("create-db")
+    #def create_db_command():
+     #   """Crée les tables de la base de données."""
+      #  db.create_all()
+       # print("Base de données initialisée !")
 
     return app

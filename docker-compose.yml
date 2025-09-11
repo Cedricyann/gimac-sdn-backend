@@ -11,7 +11,9 @@ services:
       - FLASK_APP=run:app
       - FLASK_ENV=development
       - DATABASE_URL=mysql+pymysql://user:password@db/gimac_db
-      - FLOODLIGHT_URL=http://controller:8080
+      - FLOODLIGHT_URL=http://localhost:8080
+    # Permet au conteneur d'accéder au réseau de l'hôte
+    network_mode: "host" 
     depends_on:
       - db
       - controller
@@ -28,10 +30,6 @@ services:
       - MYSQL_PASSWORD=password
     volumes:
       - mysql_data:/var/lib/mysql
-  controller:
-    build: ./floodlight
-    ports:
-      - "8080:8080"
-      - "6653:6653"
+
 volumes:
   mysql_data:
