@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from .models import Member
+from .models import Member, SecurityPolicy, VpnTunnel
 from . import db
 
 # Créer un Blueprint pour regrouper nos routes d'API
