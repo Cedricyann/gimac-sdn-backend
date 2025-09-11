@@ -1,18 +1,14 @@
-# Utiliser une image Java légère (JRE), car nous n'avons plus besoin de compiler (JDK)
+# Utiliser une image Java légère
 FROM openjdk:8-jre-slim
 
-# Installer curl, un outil pour télécharger des fichiers
-RUN apt-get update && apt-get install -y curl
-
-# Définir la version de Floodlight que nous voulons
+# Définir la version de Floodlight
 ENV FLOODLIGHT_VERSION 1.2
-# Construire l'URL de téléchargement
-ENV FLOODLIGHT_URL https://github.com/floodlight/floodlight/releases/download/v${FLOODLIGHT_VERSION}/floodlight.jar
 
-# Télécharger le fichier .jar pré-compilé et le nommer floodlight.jar
-RUN curl -L ${FLOODLIGHT_URL} -o /floodlight.jar
+# Utiliser l'instruction ADD pour télécharger le fichier directement.
+# C'est une méthode plus robuste que d'exécuter curl.
+ADD https://github.com/floodlight/floodlight/releases/download/v${FLOODLIGHT_VERSION}/floodlight.jar /floodlight.jar
 
-# Exposer les ports nécessaires (API REST et OpenFlow)
+# Exposer les ports
 EXPOSE 8080 6653
 
 # Commande pour lancer le contrôleur
