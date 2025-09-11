@@ -9,6 +9,8 @@ RUN git clone https://github.com/floodlight/floodlight.git
 
 # Se placer dans le dossier et compiler le projet
 WORKDIR /floodlight
+RUN git submodule init && git submodule update 
+
 RUN ant
 
 # Étape 2: Créer l'image finale légère à partir d'un JRE
