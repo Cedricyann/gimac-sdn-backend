@@ -16,7 +16,6 @@ services:
     network_mode: "host" 
     depends_on:
       - db
-      - controller
 
   # Service pour la base de données MySQL
   db:
