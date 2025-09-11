@@ -1,26 +1,19 @@
-# Étape 1: Utiliser une image de base avec Java et les outils de build
-FROM openjdk:8-jdk as builder
-
-# Installer les dépendances pour compiler Floodlight
-RUN apt-get update && apt-get install -y git ant
-
-# Cloner le code source de Floodlight
-RUN git clone https://github.com/floodlight/floodlight.git
-
-# Se placer dans le dossier et compiler le projet
-WORKDIR /floodlight
-RUN git submodule init && git submodule update 
-
-RUN ant
-
-# Étape 2: Créer l'image finale légère à partir d'un JRE
+# Utiliser une image Java légère (JRE), car nous n'avons plus besoin de compiler (JDK)
 FROM openjdk:8-jre-slim
 
-# Copier uniquement le fichier .jar compilé depuis l'étape de build
-COPY --from=builder /floodlight/target/floodlight.jar /floodlight.jar
+# Installer curl, un outil pour télécharger des fichiers
+RUN apt-get update && apt-get install -y curl
+
+# Définir la version de Floodlight que nous voulons
+ENV FLOODLIGHT_VERSION 1.2
+# Construire l'URL de téléchargement
+ENV FLOODLIGHT_URL https://github.com/floodlight/floodlight/releases/download/v${FLOODLIGHT_VERSION}/floodlight.jar
+
+# Télécharger le fichier .jar pré-compilé et le nommer floodlight.jar
+RUN curl -L ${FLOODLIGHT_URL} -o /floodlight.jar
 
 # Exposer les ports nécessaires (API REST et OpenFlow)
 EXPOSE 8080 6653
 
-# Commande pour lancer le contrôleur au démarrage du conteneur
+# Commande pour lancer le contrôleur
 CMD ["java", "-jar", "/floodlight.jar"]
