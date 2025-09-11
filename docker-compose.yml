@@ -3,8 +3,8 @@ services:
   # Service pour notre application Backend
   backend:
     build: .
-    ports:
-      - "5000:5000"
+   # ports:
+    #  - "5000:5000"
     volumes:
       - .:/app
     environment:
