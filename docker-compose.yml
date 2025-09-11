@@ -1,32 +1,30 @@
-version: '3.8'
 services:
-  # Service pour notre application Backend
   backend:
     build: .
-   # ports:
-    #  - "5000:5000"
+    # On remet le mapping de port, car le conteneur est de retour sur le réseau Docker
+    ports:
+      - "5000:5000"
     volumes:
       - .:/app
     environment:
       - FLASK_APP=run:app
       - FLASK_ENV=development
       - DATABASE_URL=mysql+pymysql://user:password@db/gimac_db
-      - FLOODLIGHT_URL=http://localhost:8080
-    # Permet au conteneur d'accéder au réseau de l'hôte
-    network_mode: "host" 
+      - FLOODLIGHT_URL=http://host.docker.internal:8080
+    # On ajoute une "carte" pour que le conteneur sache qui est l'hôte
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       - db
 
-  # Service pour la base de données MySQL
   db:
     image: mysql:8.0
-    ports:
-      - "3306:3306"
+    # Pas de mapping de port nécessaire pour la DB, elle ne parle qu'au backend
     environment:
-      - MYSQL_ROOT_PASSWORD=rootpassword
-      - MYSQL_DATABASE=gimac_db
-      - MYSQL_USER=user
-      - MYSQL_PASSWORD=password
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: gimac_db
+      MYSQL_USER: user
+      MYSQL_PASSWORD: password
     volumes:
       - mysql_data:/var/lib/mysql
 
