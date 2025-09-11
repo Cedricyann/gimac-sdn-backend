@@ -6,12 +6,15 @@ services:
     ports:
       - "5000:5000"
     volumes:
-      - .:/app
+      - ./app:/app
     environment:
+      - FLASK_APP=run:app
       - FLASK_ENV=development
       - DATABASE_URL=mysql+pymysql://user:password@db/gimac_db
+      - FLOODLIGHT_URL=http://controller:8080
     depends_on:
       - db
+      - controller
 
   # Service pour la base de données MySQL
   db:
@@ -25,7 +28,10 @@ services:
       - MYSQL_PASSWORD=password
     volumes:
       - mysql_data:/var/lib/mysql
-
+  controller:
+    build: ./floodlight
+    ports:
+      - "8080:8080"
+      - "6653:6653"
 volumes:
   mysql_data:
-  
