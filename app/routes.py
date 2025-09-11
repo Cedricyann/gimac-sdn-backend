@@ -1,6 +1,7 @@
 from flask import Blueprint, request, jsonify
 from .models import Member, SecurityPolicy, VpnTunnel
 from . import db
+from .sdn_controller import FloodlightController
 
 # Créer un Blueprint pour regrouper nos routes d'API
 api_bp = Blueprint('api_bp', __name__, url_prefix='/api')
@@ -63,21 +64,21 @@ def get_policies():
     policies = SecurityPolicy.query.all()
     return jsonify([policy.to_dict() for policy in policies])
 
-@api_bp.route('/tunnels', methods=['POST'])
-def create_tunnel():
-    data = request.get_json()
-    if not data or 'nom' not in data or 'src_ip' not in data or 'dst_ip' not in data:
-        return jsonify({'error': 'Les champs nom, src_ip et dst_ip sont requis'}), 400
+#@api_bp.route('/tunnels', methods=['POST'])
+#def create_tunnel():
+ #   data = request.get_json()
+  #  if not data or 'nom' not in data or 'src_ip' not in data or 'dst_ip' not in data:
+   #     return jsonify({'error': 'Les champs nom, src_ip et dst_ip sont requis'}), 400
 
-    new_tunnel = VpnTunnel(
-        nom=data['nom'],
-        src_ip=data['src_ip'],
-        dst_ip=data['dst_ip'],
-        policy_id=data.get('policy_id') # Optionnel
-    )
-    db.session.add(new_tunnel)
-    db.session.commit()
-    return jsonify(new_tunnel.to_dict()), 201
+    #new_tunnel = VpnTunnel(
+     #   nom=data['nom'],
+      #  src_ip=data['src_ip'],
+       # dst_ip=data['dst_ip'],
+        #policy_id=data.get('policy_id') # Optionnel
+    #)
+    #db.session.add(new_tunnel)
+    #db.session.commit()
+    #return jsonify(new_tunnel.to_dict()), 201
 
 @api_bp.route('/tunnels', methods=['GET'])
 def get_tunnels():
@@ -97,9 +98,79 @@ def update_tunnel(tunnel_id):
     db.session.commit()
     return jsonify(tunnel.to_dict())
 
+#@api_bp.route('/tunnels/<int:tunnel_id>', methods=['DELETE'])
+#def delete_tunnel(tunnel_id):
+#    tunnel = db.get_or_404(VpnTunnel, tunnel_id)
+#    db.session.delete(tunnel)
+#    db.session.commit()
+#    return jsonify({'success': 'Tunnel supprimé'})
+
+@api_bp.route('/tunnels', methods=['POST'])
+def create_tunnel():
+    data = request.get_json()
+    if not data or 'nom' not in data or 'src_ip' not in data or 'dst_ip' not in data:
+        return jsonify({'error': 'Les champs nom, src_ip et dst_ip sont requis'}), 400
+    
+    # Étape 1: Sauvegarder le tunnel en base de données avec un statut PENDING
+    new_tunnel = VpnTunnel(
+        nom=data['nom'],
+        src_ip=data['src_ip'],
+        dst_ip=data['dst_ip'],
+        policy_id=data.get('policy_id'),
+        status='PENDING'
+    )
+    db.session.add(new_tunnel)
+    db.session.commit()
+
+    # Étape 2: Pousser les règles de flux vers le contrôleur SDN
+    sdn = FloodlightController()
+    
+    # Note: Pour une vraie implémentation, il faudrait trouver dynamiquement
+    # les switchs et les ports. Pour l'instant, on les met en dur pour le test.
+    flow_forward = {
+        "switch":"00:00:00:00:00:00:00:01",
+        "name":f"tun-{new_tunnel.id}-forward",
+        "priority":"32768",
+        "ipv4_src":new_tunnel.src_ip,
+        "ipv4_dst":new_tunnel.dst_ip,
+        "eth_type":"0x0800",
+        "actions":"output=2"
+    }
+    
+    flow_return = {
+        "switch":"00:00:00:00:00:00:00:01",
+        "name":f"tun-{new_tunnel.id}-return",
+        "priority":"32768",
+        "ipv4_src":new_tunnel.dst_ip,
+        "ipv4_dst":new_tunnel.src_ip,
+        "eth_type":"0x0800",
+        "actions":"output=1"
+    }
+
+    success_fwd, _ = sdn.push_flow(flow_forward)
+    success_ret, _ = sdn.push_flow(flow_return)
+
+    # Étape 3: Mettre à jour le statut du tunnel en fonction du résultat
+    if success_fwd and success_ret:
+        new_tunnel.status = 'ACTIVE'
+        db.session.commit()
+        return jsonify(new_tunnel.to_dict()), 201
+    else:
+        # En cas d'échec, on annule (compensation) : on supprime le tunnel de la BDD
+        db.session.delete(new_tunnel)
+        db.session.commit()
+        return jsonify({'error': 'Échec de la configuration du tunnel sur le réseau SDN'}), 500
+
 @api_bp.route('/tunnels/<int:tunnel_id>', methods=['DELETE'])
 def delete_tunnel(tunnel_id):
     tunnel = db.get_or_404(VpnTunnel, tunnel_id)
+    
+    # Étape 1: Supprimer les règles de flux du réseau d'abord
+    sdn = FloodlightController()
+    sdn.delete_flow(f"tun-{tunnel.id}-forward")
+    sdn.delete_flow(f"tun-{tunnel.id}-return")
+
+    # Étape 2: Ensuite, supprimer le tunnel de la base de données
     db.session.delete(tunnel)
     db.session.commit()
     return jsonify({'success': 'Tunnel supprimé'})
