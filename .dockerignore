@@ -1,0 +1,18 @@
+# .dockerignore
+
+# Ignorer le répertoire de données de la base de données
+mysql_data/
+
+# Ignorer l'environnement virtuel Python s'il existe
+venv/
+.venv/
+
+# Ignorer les métadonnées Git et des éditeurs de code
+.git/
+.gitignore
+.idea/
+.vscode/
+
+# Ignorer les fichiers de cache Python
+__pycache__/
+*.pyc
