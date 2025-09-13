@@ -165,15 +165,22 @@ def create_tunnel():
         return jsonify({'error': 'Échec de la configuration du tunnel sur le réseau SDN'}), 500
 
 @api_bp.route('/tunnels/<int:tunnel_id>', methods=['DELETE'])
-def delete_tunnel(tunnel_id):
+# NOUVELLE VERSION (CORRIGÉE)
+@api_bp.route('/tunnels/<int:tunnel_id>', methods=['GET', 'DELETE'])
+def handle_single_tunnel(tunnel_id):
     tunnel = db.get_or_404(VpnTunnel, tunnel_id)
     
-    # Étape 1: Supprimer les règles de flux du réseau d'abord
-    sdn = FloodlightController()
-    sdn.delete_flow(f"tun-{tunnel.id}-forward")
-    sdn.delete_flow(f"tun-{tunnel.id}-return")
+    if request.method == 'GET':
+        return jsonify(tunnel.to_dict())
+    
+    if request.method == 'DELETE':
+        # Étape 1: Supprimer les règles de flux du réseau
+        sdn = FloodlightController()
+        sdn.delete_flow(f"tun-{tunnel.id}-forward")
+        sdn.delete_flow(f"tun-{tunnel.id}-return")
 
-    # Étape 2: Ensuite, supprimer le tunnel de la base de données
-    db.session.delete(tunnel)
-    db.session.commit()
-    return jsonify({'success': 'Tunnel supprimé'})
+        # Étape 2: Supprimer le tunnel de la base de données
+        db.session.delete(tunnel)
+        db.session.commit()
+        
+        return jsonify({'success': 'Tunnel supprimé avec succès'})
