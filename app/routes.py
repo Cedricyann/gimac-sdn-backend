@@ -157,6 +157,9 @@ def create_tunnel():
         return jsonify(new_tunnel.to_dict()), 201
     else:
         # En cas d'échec, on annule (compensation) : on supprime le tunnel de la BDD
+           # En cas d'échec, on annule la création (rollback)
+        sdn.delete_flow(f"tun-{new_tunnel.id}-forward")
+        sdn.delete_flow(f"tun-{new_tunnel.id}-return")
         db.session.delete(new_tunnel)
         db.session.commit()
         return jsonify({'error': 'Échec de la configuration du tunnel sur le réseau SDN'}), 500
