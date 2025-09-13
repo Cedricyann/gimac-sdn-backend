@@ -1,7 +1,7 @@
 services:
   backend:
     build: .
-    # On remet le mapping de port, car le conteneur est de retour sur le réseau Docker
+    # On garde le mapping de port pour pouvoir accéder à l'API depuis l'extérieur
     ports:
       - "5000:5000"
     volumes:
@@ -10,16 +10,14 @@ services:
       - FLASK_APP=run:app
       - FLASK_ENV=development
       - DATABASE_URL=mysql+pymysql://user:password@db/gimac_db
-      - FLOODLIGHT_URL=http://host.docker.internal:8080
-    # On ajoute une "carte" pour que le conteneur sache qui est l'hôte
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      # On pointe directement vers l'IP du serveur du contrôleur
+      - FLOODLIGHT_URL=http://192.168.80.140:8080
     depends_on:
       - db
 
   db:
     image: mysql:8.0
-    # Pas de mapping de port nécessaire pour la DB, elle ne parle qu'au backend
+    # La base de données n'a pas besoin d'être exposée à l'extérieur
     environment:
       MYSQL_ROOT_PASSWORD: rootpassword
       MYSQL_DATABASE: gimac_db
@@ -27,4 +25,3 @@ services:
       MYSQL_PASSWORD: password
     volumes:
       - ./mysql_data:/var/lib/mysql
-
