@@ -1,0 +1,4 @@
+# .gitignore
+
+# Ignore the MySQL live data directory
+mysql_data/
