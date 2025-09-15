@@ -106,6 +106,10 @@ class AuditLog(db.Model):
     timestamp = db.Column(db.DateTime, server_default=db.func.now())
     action = db.Column(db.String(100), nullable=False) # ex: 'CREATE_TUNNEL'
     details = db.Column(db.String(255), nullable=True) # ex: "Tunnel 'TUNNEL_X' créé"
+    ip_address = db.Column(db.String(45), nullable=True)
+    resource_type = db.Column(db.String(50), nullable=True) # Ex: 'TUNNEL', 'MEMBER'
+    resource_id = db.Column(db.Integer, nullable=True)     # Ex: L'ID du tunnel ou du membre affecté
+
 
     # Relation : L'action a été réalisée par un utilisateur
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
@@ -117,5 +121,8 @@ class AuditLog(db.Model):
             "timestamp": self.timestamp.isoformat(),
             "user": self.user.username,
             "action": self.action,
-            "details": self.details
+            "details": self.details,
+            "ip_address": self.ip_address,
+            "resource_type": self.resource_type,
+            "resource_id": self.resource_id      
         }

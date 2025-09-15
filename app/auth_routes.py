@@ -5,7 +5,7 @@ from .models import User, Role
 from . import db
 from flask_jwt_extended import create_access_token, jwt_required
 from .decorators import role_required
-
+from .utils import log_security_event
 auth_bp = Blueprint('auth_bp', __name__, url_prefix='/auth')
 
 @auth_bp.route('/register', methods=['POST'])
@@ -38,12 +38,37 @@ def login():
     if not data or not 'username' in data or not 'password' in data:
         return jsonify({'error': 'Nom d\'utilisateur et mot de passe requis'}), 401
     
-    user = User.query.filter_by(username=data['username']).first()
+    # On récupère le nom d'utilisateur pour pouvoir le logger
+    username_attempt = data.get('username')
+    
+    user = User.query.filter_by(username=username_attempt).first()
     
     if user is None or not user.check_password(data['password']):
+        # --- JOURNALISATION D'UN ÉCHEC ---
+        # On ne peut pas utiliser log_audit car l'utilisateur n'est pas authentifié.
+        # On va donc créer une entrée de log manuelle sans user_id.
+        try:
+            log_entry = AuditLog(action='LOGIN_FAILED', details=f'Tentative de connexion échouée pour l\'utilisateur "{username_attempt}"')
+            db.session.add(log_entry)
+            db.session.commit()
+        except Exception as e:
+            print(f"Erreur lors de la journalisation de l'échec de connexion: {e}")
+        
         return jsonify({'error': 'Identifiants invalides'}), 401
         
+    # Si on arrive ici, le login a réussi.
+    
     additional_claims = {"role": user.role.name if user.role else None}
     access_token = create_access_token(identity=str(user.id), additional_claims=additional_claims)
     
+    # --- JOURNALISATION D'UN SUCCÈS ---
+    # Ici, on peut utiliser notre fonction d'aide car on va avoir un jeton valide.
+    # Pour cela, on doit créer une entrée de log manuelle car log_audit dépend du jeton.
+    try:
+        log_entry = AuditLog(user_id=user.id, action='LOGIN_SUCCESS', details=f'Connexion réussie pour l\'utilisateur "{user.username}"')
+        db.session.add(log_entry)
+        db.session.commit()
+    except Exception as e:
+        print(f"Erreur lors de la journalisation du succès de connexion: {e}")
+        
     return jsonify(access_token=access_token)
