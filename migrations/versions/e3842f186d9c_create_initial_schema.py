@@ -1,8 +1,8 @@
-"""Initial database schema
+"""Create initial schema...
 
-Revision ID: 6ede18a3d437
+Revision ID: e3842f186d9c
 Revises: 
-Create Date: 2025-09-13 17:30:05.518870
+Create Date: 2025-09-14 00:15:28.684233
 
 """
 from alembic import op
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision = '6ede18a3d437'
+revision = 'e3842f186d9c'
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -37,10 +37,12 @@ def upgrade():
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('nom', sa.String(length=80), nullable=False),
     sa.Column('status', sa.String(length=20), nullable=False),
-    sa.Column('src_ip', sa.String(length=15), nullable=False),
-    sa.Column('dst_ip', sa.String(length=15), nullable=False),
+    sa.Column('src_member_id', sa.Integer(), nullable=False),
+    sa.Column('dst_member_id', sa.Integer(), nullable=False),
     sa.Column('policy_id', sa.Integer(), nullable=True),
+    sa.ForeignKeyConstraint(['dst_member_id'], ['member.id'], ),
     sa.ForeignKeyConstraint(['policy_id'], ['security_policy.id'], ),
+    sa.ForeignKeyConstraint(['src_member_id'], ['member.id'], ),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('nom')
     )
