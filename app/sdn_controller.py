@@ -1,45 +1,66 @@
-# Dans app/sdn_controller.py
 import requests
 import os
 
 class FloodlightController:
+    """
+    Classe pour interagir avec un contrôleur SDN Floodlight.
+    Permet de récupérer des informations sur le réseau (hôtes) et de gérer les flux.
+    """
     def __init__(self):
-        self.controller_url = os.environ.get("FLOODLIGHT_URL", "http://localhost:8080")
+        """Initialise le contrôleur en définissant les endpoints de l'API."""
+        self.controller_url = os.environ.get("FLOODLIGHT_URL", "http://192.168.80.140:8080")
         self.flow_pusher_endpoint = f"{self.controller_url}/wm/staticflowentrypusher/json"
-        self.device_manager_endpoint = f"{self.controller_url}/wm/device/" # <-- AJOUTER CETTE LIGNE
+        self.device_manager_endpoint = f"{self.controller_url}/wm/device/"
 
     def get_hosts(self):
         """
-        Récupère la liste des hôtes. 
-        NOTE : CETTE FONCTION EST ACTUELLEMENT SIMULÉE POUR LE DÉVELOPPEMENT.
-        """
-        print("ATTENTION: Le contrôleur SDN est simulé. Utilisation d'une fausse liste d'hôtes.")
+        Récupère la liste des hôtes (devices) découverts par le contrôleur Floodlight.
+        Cette fonction remplace la simulation statique par un véritable appel API.
         
-        # Voici notre fausse liste d'hôtes. Vous pouvez modifier ces données
-        # pour simuler la topologie de votre réseau final.
-        fake_hosts = [
-            {
-                "ipv4": ["10.0.0.1"],
-                "mac": ["00:00:00:00:00:01"],
-                "attachmentPoint": [{"switchDPID": "00:00:00:00:00:00:00:01", "port": "1"}]
-            },
-            {
-                "ipv4": ["10.0.0.2"],
-                "mac": ["00:00:00:00:00:02"],
-                "attachmentPoint": [{"switchDPID": "00:00:00:00:00:00:00:01", "port": "2"}]
-            },
-            {
-                "ipv4": ["10.0.0.3"],
-                "mac": ["00:00:00:00:00:03"],
-                "attachmentPoint": [{"switchDPID": "00:00:00:00:00:00:00:02", "port": "1"}]
-            }
-        ]
-        return True, fake_hosts
+        Returns:
+            tuple: Un tuple (bool, data) où bool indique le succès de l'opération
+                   et data est soit la liste des hôtes, soit un message d'erreur.
+        """
+        print(f"INFO: Tentative de récupération des hôtes depuis {self.device_manager_endpoint}")
+        try:
+            # Envoie une requête GET à l'API du gestionnaire de périphériques de Floodlight.
+            response = requests.get(self.device_manager_endpoint, timeout=5) # Ajout d'un timeout
+            
+            # Lève une exception si la requête a échoué (codes 4xx ou 5xx).
+            response.raise_for_status()
+            
+            # Tente de décoder la réponse JSON.
+            hosts = response.json()
+
+            # La réponse de Floodlight est directement une liste, on vérifie ce format.
+            if not isinstance(hosts, list):
+                print(f"ERREUR: La réponse du contrôleur SDN n'est pas une liste d'hôtes valide. Réponse reçue: {hosts}")
+                return False, "Format de réponse invalide du contrôleur"
+
+            print(f"INFO: {len(hosts)} hôte(s) découvert(s) avec succès par le contrôleur SDN.")
+            return True, hosts
+
+        except requests.exceptions.Timeout:
+            print(f"ERREUR: Le contrôleur SDN à l'adresse {self.controller_url} n'a pas répondu à temps.")
+            return False, "Timeout lors de la connexion au contrôleur SDN"
+        except requests.exceptions.RequestException as e:
+            print(f"ERREUR: Impossible de récupérer les hôtes du contrôleur SDN. Erreur: {e}")
+            return False, str(e)
+        except ValueError as e: # Gère les erreurs de décodage JSON
+            print(f"ERREUR: Impossible de décoder la réponse JSON du contrôleur SDN. Réponse: {response.text}")
+            return False, "Réponse JSON invalide du contrôleur"
 
     def push_flow(self, flow_data):
-        """Pousse une nouvelle règle de flux vers Floodlight."""
+        """
+        Pousse une nouvelle règle de flux statique vers Floodlight.
+        
+        Args:
+            flow_data (dict): Un dictionnaire décrivant la règle de flux.
+
+        Returns:
+            tuple: (bool, data) indiquant le succès et la réponse du contrôleur.
+        """
         try:
-            # On utilise maintenant self.flow_pusher_endpoint
             response = requests.post(self.flow_pusher_endpoint, json=flow_data)
             response.raise_for_status()
             print(f"INFO: Règle de flux '{flow_data.get('name')}' poussée avec succès.")
@@ -49,14 +70,22 @@ class FloodlightController:
             return False, str(e)
 
     def delete_flow(self, flow_name):
-        """Supprime une règle de flux par son nom."""
+        """
+        Supprime une règle de flux statique par son nom.
+
+        Args:
+            flow_name (str): Le nom de la règle de flux à supprimer.
+
+        Returns:
+            tuple: (bool, data) indiquant le succès et la réponse du contrôleur.
+        """
         try:
             payload = {'name': flow_name}
-            # On utilise maintenant self.flow_pusher_endpoint
             response = requests.delete(self.flow_pusher_endpoint, json=payload)
-            if response.status_code >= 400:
+            # Ne lève pas d'erreur pour un 404 car cela peut signifier que le flux n'existait déjà plus.
+            if response.status_code >= 400 and response.status_code != 404:
                 response.raise_for_status()
-            print(f"INFO: Règle de flux '{flow_name}' supprimée avec succès.")
+            print(f"INFO: Règle de flux '{flow_name}' supprimée avec succès (ou n'existait pas).")
             return True, {}
         except requests.exceptions.RequestException as e:
             print(f"ERREUR: Impossible de supprimer la règle de flux '{flow_name}'. Erreur: {e}")

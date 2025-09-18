@@ -13,8 +13,10 @@ services:
       # On pointe directement vers l'IP du serveur du contrôleur
       - FLOODLIGHT_URL=http://192.168.80.140:8080
       - JWT_SECRET_KEY=votre_super_secret_personnel_et_complique_ici
+    # Modifié pour attendre que la base de données soit "healthy"
     depends_on:
-      - db
+      db:
+        condition: service_healthy
 
   db:
     image: mysql:8.0
@@ -26,3 +28,9 @@ services:
       MYSQL_PASSWORD: password
     volumes:
       - ./mysql_data:/var/lib/mysql
+    # Ajout de la section healthcheck pour garantir que MySQL est prêt
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

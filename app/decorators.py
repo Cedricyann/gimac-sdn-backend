@@ -1,12 +1,8 @@
-# Dans app/decorators.py
 from functools import wraps
 from flask import jsonify
 from flask_jwt_extended import get_jwt
 
 def role_required(*roles):
-    """
-    Décorateur personnalisé qui vérifie que l'utilisateur a l'un des rôles requis.
-    """
     def wrapper(fn):
         @wraps(fn)
         def decorator(*args, **kwargs):

@@ -1,48 +1,68 @@
-from . import db  # Importe l'objet db depuis __init__.py
+# vpn_orchestrator/models.py
+
+from . import db
 from werkzeug.security import generate_password_hash, check_password_hash
+from datetime import datetime
+from sqlalchemy.ext.hybrid import hybrid_property
 
 class Member(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     nom = db.Column(db.String(80), unique=True, nullable=False)
     code = db.Column(db.String(10), unique=True, nullable=False)
     ip_simulee = db.Column(db.String(15), nullable=True)
+    # ✅ CHAMPS AJOUTÉS
+    status = db.Column(db.String(20), nullable=False, default='active') # 'active' ou 'inactive'
+    date_created = db.Column(db.DateTime, default=datetime.utcnow)
 
+    # ✅ MÉTHODE to_dict MISE À JOUR
     def to_dict(self):
         return {
             "id": self.id,
             "nom": self.nom,
             "code": self.code,
-            "ip_simulee": self.ip_simulee
+            "ip_simulee": self.ip_simulee,
+            "status": self.status,
+            "joinDate": self.date_created.isoformat()
         }
+
+# ... (le reste du fichier models.py reste inchangé) ...
 
 class SecurityPolicy(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     nom = db.Column(db.String(80), unique=True, nullable=False)
-    # Plus tard, nous ajouterons des règles ici
+    description = db.Column(db.String(255), nullable=True)
+    date_created = db.Column(db.DateTime, default=datetime.utcnow)
 
-    def to_dict(self):
-        return {
+    @hybrid_property
+    def tunnels_count(self):
+        return len(self.tunnels)
+
+    def to_dict(self, include_rules=False):
+        data = {
             "id": self.id,
-            "nom": self.nom
+            "nom": self.nom,
+            "description": self.description,
+            "tunnelsCount": self.tunnels_count,
+            "created": self.date_created.isoformat() if self.date_created else None
         }
+        if include_rules:
+            data['rules'] = [rule.to_dict() for rule in self.rules]
+        return data
 
 class VpnTunnel(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     nom = db.Column(db.String(80), unique=True, nullable=False)
     status = db.Column(db.String(20), nullable=False, default='INACTIVE')
-    # On supprime src_ip et dst_ip pour les remplacer par des relations
-    # src_ip = db.Column(db.String(15), nullable=False)
-    # dst_ip = db.Column(db.String(15), nullable=False)
+    description = db.Column(db.String(255), nullable=True)
+    protocol = db.Column(db.String(10), nullable=True, default='ANY')
+    source_port = db.Column(db.Integer, nullable=True)
+    destination_port = db.Column(db.Integer, nullable=True)
+    date_created = db.Column(db.DateTime, default=datetime.utcnow)
 
-    # Relation : Un tunnel a un membre source et un membre destination
     src_member_id = db.Column(db.Integer, db.ForeignKey('member.id'), nullable=False)
     dst_member_id = db.Column(db.Integer, db.ForeignKey('member.id'), nullable=False)
-
     src_member = db.relationship('Member', foreign_keys=[src_member_id])
     dst_member = db.relationship('Member', foreign_keys=[dst_member_id])
-    # --------------------
-
-    # Relation : Un tunnel peut avoir une politique de sécurité
     policy_id = db.Column(db.Integer, db.ForeignKey('security_policy.id'), nullable=True)
     policy = db.relationship('SecurityPolicy', backref='tunnels')
 
@@ -51,11 +71,16 @@ class VpnTunnel(db.Model):
             "id": self.id,
             "nom": self.nom,
             "status": self.status,
-            # On inclut maintenant les noms et IPs des membres liés
+            "description": self.description,
+            "protocol": self.protocol,
+            "sourcePort": self.source_port,
+            "destPort": self.destination_port,
+            "created": self.date_created.isoformat(),
             "source": self.src_member.to_dict(),
             "destination": self.dst_member.to_dict(),
             "policy_id": self.policy_id
         }
+
 class Role(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(64), unique=True, nullable=False)
@@ -63,13 +88,20 @@ class Role(db.Model):
 
     def __repr__(self):
         return f'<Role {self.name}>'
+
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(64), index=True, unique=True, nullable=False)
     password_hash = db.Column(db.String(256))
-
-    # Ajout de la clé étrangère pour lier à un rôle
     role_id = db.Column(db.Integer, db.ForeignKey('role.id'))
+    first_name = db.Column(db.String(80), nullable=True, default='')
+    last_name = db.Column(db.String(80), nullable=True, default='')
+    email = db.Column(db.String(120), unique=True, nullable=True)
+    phone_number = db.Column(db.String(20), nullable=True)
+    avatar_url = db.Column(db.String(255), nullable=True)
+    two_factor_secret = db.Column(db.String(16), nullable=True)
+    two_factor_enabled = db.Column(db.Boolean, default=False, nullable=False)
+    preferences = db.Column(db.JSON, nullable=True)
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
@@ -81,48 +113,59 @@ class User(db.Model):
         return {
             'id': self.id,
             'username': self.username,
-            'role': self.role.name if self.role else None
+            'role': self.role.name if self.role else None,
+            'first_name': self.first_name,
+            'last_name': self.last_name,
+            'email': self.email,
+            'phone_number': self.phone_number,
+            'avatar_url': self.avatar_url,
+            'preferences': self.preferences or {},
+            'two_factor_enabled': self.two_factor_enabled
         }
+
 class FlowRule(db.Model):
     id = db.Column(db.Integer, primary_key=True)
-    action = db.Column(db.String(10), nullable=False)  # ex: 'ALLOW' ou 'DENY'
-    protocol = db.Column(db.String(10), nullable=False) # ex: 'TCP' ou 'UDP'
-    port = db.Column(db.Integer, nullable=False)       # ex: 443
-
-    # Relation : Une règle appartient à une politique de sécurité
+    action = db.Column(db.String(10), nullable=False)
+    protocol = db.Column(db.String(10), nullable=False)
+    source_port = db.Column(db.String(50), nullable=True, default='*')
+    dest_port = db.Column(db.String(50), nullable=True, default='*')
+    
     policy_id = db.Column(db.Integer, db.ForeignKey('security_policy.id'), nullable=False)
-    policy = db.relationship('SecurityPolicy', backref=db.backref('rules', lazy=True))
+    policy = db.relationship('SecurityPolicy', backref=db.backref('rules', lazy=True, cascade="all, delete-orphan"))
 
     def to_dict(self):
         return {
             "id": self.id,
             "action": self.action,
             "protocol": self.protocol,
-            "port": self.port,
-            "policy_id": self.policy_id
+            "sourcePort": self.source_port,
+            "destPort": self.dest_port,
         }
+
 class AuditLog(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     timestamp = db.Column(db.DateTime, server_default=db.func.now())
-    action = db.Column(db.String(100), nullable=False) # ex: 'CREATE_TUNNEL'
-    details = db.Column(db.String(255), nullable=True) # ex: "Tunnel 'TUNNEL_X' créé"
+    action = db.Column(db.String(100), nullable=False)
+    details = db.Column(db.String(255), nullable=True)
     ip_address = db.Column(db.String(45), nullable=True)
-    resource_type = db.Column(db.String(50), nullable=True) # Ex: 'TUNNEL', 'MEMBER'
-    resource_id = db.Column(db.Integer, nullable=True)     # Ex: L'ID du tunnel ou du membre affecté
-
-
-    # Relation : L'action a été réalisée par un utilisateur
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    resource_type = db.Column(db.String(50), nullable=True)
+    resource_id = db.Column(db.Integer, nullable=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
     user = db.relationship('User', backref='audit_logs')
 
     def to_dict(self):
         return {
             "id": self.id,
             "timestamp": self.timestamp.isoformat(),
-            "user": self.user.username,
+            "user": self.user.username if self.user else "Anonymous",
             "action": self.action,
             "details": self.details,
             "ip_address": self.ip_address,
             "resource_type": self.resource_type,
-            "resource_id": self.resource_id      
+            "resource_id": self.resource_id
         }
+
+class TokenBlocklist(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    jti = db.Column(db.String(36), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
