@@ -1,8 +1,8 @@
 """create role table
 
-Revision ID: 62789f78e093
+Revision ID: ce2ccde032b0
 Revises: 
-Create Date: 2025-09-17 12:59:33.961570
+Create Date: 2025-09-19 13:14:00.354660
 
 """
 from alembic import op
@@ -10,7 +10,7 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision = '62789f78e093'
+revision = 'ce2ccde032b0'
 down_revision = None
 branch_labels = None
 depends_on = None
@@ -23,6 +23,8 @@ def upgrade():
     sa.Column('nom', sa.String(length=80), nullable=False),
     sa.Column('code', sa.String(length=10), nullable=False),
     sa.Column('ip_simulee', sa.String(length=15), nullable=True),
+    sa.Column('status', sa.String(length=20), nullable=False),
+    sa.Column('date_created', sa.DateTime(), nullable=True),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('code'),
     sa.UniqueConstraint('nom')
@@ -36,6 +38,8 @@ def upgrade():
     op.create_table('security_policy',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('nom', sa.String(length=80), nullable=False),
+    sa.Column('description', sa.String(length=255), nullable=True),
+    sa.Column('date_created', sa.DateTime(), nullable=True),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('nom')
     )
@@ -52,7 +56,8 @@ def upgrade():
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('action', sa.String(length=10), nullable=False),
     sa.Column('protocol', sa.String(length=10), nullable=False),
-    sa.Column('port', sa.Integer(), nullable=False),
+    sa.Column('source_port', sa.String(length=50), nullable=True),
+    sa.Column('dest_port', sa.String(length=50), nullable=True),
     sa.Column('policy_id', sa.Integer(), nullable=False),
     sa.ForeignKeyConstraint(['policy_id'], ['security_policy.id'], ),
     sa.PrimaryKeyConstraint('id')
@@ -70,6 +75,8 @@ def upgrade():
     sa.Column('two_factor_secret', sa.String(length=16), nullable=True),
     sa.Column('two_factor_enabled', sa.Boolean(), nullable=False),
     sa.Column('preferences', sa.JSON(), nullable=True),
+    sa.Column('date_created', sa.DateTime(), nullable=True),
+    sa.Column('last_login', sa.DateTime(), nullable=True),
     sa.ForeignKeyConstraint(['role_id'], ['role.id'], ),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('email')

@@ -1,7 +1,7 @@
 # vpn_orchestrator/routes.py
 
 from flask import Blueprint, request, jsonify
-from .models import Member, SecurityPolicy, VpnTunnel, User, FlowRule, AuditLog
+from .models import Member, SecurityPolicy, VpnTunnel, User, Role, FlowRule, AuditLog
 from . import db
 from .sdn_controller import FloodlightController
 from flask_jwt_extended import get_jwt_identity, jwt_required
@@ -11,15 +11,69 @@ from datetime import datetime, timedelta
 
 api_bp = Blueprint('api_bp', __name__, url_prefix='/api')
 
-# --- ✅ ROUTES MEMBRES (MODIFIÉES) ---
+# --- NOUVELLE ROUTE POUR LES STATISTIQUES DU TABLEAU DE BORD ---
+@api_bp.route('/dashboard/stats', methods=['GET'])
+@jwt_required()
+@role_required('Administrateur Réseau', 'Opérateur Réseau')
+def get_dashboard_stats():
+    """
+    Fournit les statistiques clés pour l'affichage du tableau de bord.
+    """
+    try:
+        # 1. Tunnels Actifs
+        active_tunnels_count = VpnTunnel.query.filter_by(status='ACTIVE').count()
+
+        # 2. Commutateurs en ligne (via le contrôleur SDN)
+        switches_online_count = 0
+        try:
+            sdn = FloodlightController()
+            success, hosts = sdn.get_hosts()
+            if success and hosts:
+                # Compte le nombre de switchs uniques auxquels les hôtes sont connectés
+                switches_online_count = len(set(h['attachmentPoint'][0]['switchDPID'] for h in hosts if h.get('attachmentPoint')))
+        except Exception:
+            # En cas d'échec de connexion au contrôleur, on retourne 0
+            switches_online_count = 0
+
+        # 3. Trafic Agrégé (SIMULÉ)
+        # NOTE : Le modèle de données actuel ne suit pas le trafic.
+        # Nous simulons cette valeur pour la démo.
+        aggregate_traffic = 2.4 # Gbps (valeur statique pour l'exemple)
+
+        # 4. Alertes Actives (SIMULÉ)
+        # NOTE : Il n'y a pas d'entité "Alerte" dans les modèles.
+        # Nous simulons cette valeur.
+        active_alerts_count = 3
+
+        return jsonify({
+            'activeTunnels': active_tunnels_count,
+            'onlineSwitches': switches_online_count,
+            'aggregateTraffic': aggregate_traffic,
+            'activeAlerts': active_alerts_count
+        })
+
+    except Exception as e:
+        return jsonify({'error': f'Erreur lors de la récupération des statistiques: {str(e)}'}), 500
+
+
+# --- ROUTES MEMBRES (AVEC PAGINATION) ---
 @api_bp.route('/members', methods=['GET'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau', 'Utilisateur Final')
 def get_members():
-    members = Member.query.all()
-    return jsonify([member.to_dict() for member in members])
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+    
+    pagination = Member.query.order_by(Member.nom.asc()).paginate(page=page, per_page=per_page, error_out=False)
+    members = pagination.items
+    
+    return jsonify({
+        'items': [member.to_dict() for member in members],
+        'total_items': pagination.total,
+        'total_pages': pagination.pages,
+        'current_page': pagination.page
+    })
 
-# ✅ NOUVELLE ROUTE POUR LES STATISTIQUES
 @api_bp.route('/members/stats', methods=['GET'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau')
@@ -43,13 +97,11 @@ def get_member_stats():
 @role_required('Administrateur Réseau', 'Opérateur Réseau')
 def create_member():
     data = request.get_json()
-    # Le nom de la maquette pour l'IP est 'memberIp'
     required_fields = ['nom', 'code', 'ip_simulee', 'joinDate']
     if not all(field in data for field in required_fields):
         return jsonify({'error': 'Données manquantes'}), 400
 
     try:
-        # Conversion de la date du format string ISO au format datetime
         join_date = datetime.fromisoformat(data['joinDate'].replace('Z', '+00:00'))
 
         new_member = Member(
@@ -88,7 +140,6 @@ def update_member(member_id):
         member = Member.query.get_or_404(member_id)
         data = request.get_json()
         
-        # Mise à jour des champs
         member.nom = data.get('nom', member.nom)
         member.code = data.get('code', member.code)
         member.ip_simulee = data.get('ip_simulee', member.ip_simulee)
@@ -110,7 +161,6 @@ def update_member(member_id):
         db.session.rollback()
         return jsonify({'error': f'Erreur lors de la mise à jour: {str(e)}'}), 500
 
-# ... (le reste du fichier routes.py reste inchangé) ...
 @api_bp.route('/members/<int:member_id>', methods=['DELETE'])
 @jwt_required()
 @role_required('Administrateur Réseau')
@@ -142,13 +192,23 @@ def delete_member(member_id):
         db.session.rollback()
         return jsonify({'error': f'Erreur lors de la suppression: {str(e)}'}), 500
 
-# --- ROUTES TUNNELS ---
+# --- ROUTES TUNNELS (AVEC PAGINATION) ---
 @api_bp.route('/tunnels', methods=['GET'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau', 'Utilisateur Final')
 def get_tunnels():
-    tunnels = VpnTunnel.query.all()
-    return jsonify([tunnel.to_dict() for tunnel in tunnels])
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+    
+    pagination = VpnTunnel.query.order_by(VpnTunnel.date_created.desc()).paginate(page=page, per_page=per_page, error_out=False)
+    tunnels = pagination.items
+
+    return jsonify({
+        'items': [tunnel.to_dict() for tunnel in tunnels],
+        'total_items': pagination.total,
+        'total_pages': pagination.pages,
+        'current_page': pagination.page
+    })
 
 @api_bp.route('/tunnels', methods=['POST'])
 @jwt_required()
@@ -420,9 +480,7 @@ def update_tunnel_status(tunnel_id):
         db.session.rollback()
         return jsonify({'error': f'Erreur lors du changement de statut: {str(e)}'}), 500
 
-
-# --- ROUTES POLITIQUES ---
-
+# --- ROUTES POLITIQUES (AVEC PAGINATION) ---
 @api_bp.route('/policies', methods=['POST'])
 @jwt_required()
 @role_required('Administrateur Réseau')
@@ -458,8 +516,18 @@ def create_policy():
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau', 'Utilisateur Final')
 def get_policies():
-    policies = SecurityPolicy.query.all()
-    return jsonify([p.to_dict() for p in policies])
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+
+    pagination = SecurityPolicy.query.order_by(SecurityPolicy.nom.asc()).paginate(page=page, per_page=per_page, error_out=False)
+    policies = pagination.items
+
+    return jsonify({
+        'items': [p.to_dict() for p in policies],
+        'total_items': pagination.total,
+        'total_pages': pagination.pages,
+        'current_page': pagination.page
+    })
 
 @api_bp.route('/policies/<int:policy_id>', methods=['GET'])
 @jwt_required()
@@ -515,12 +583,120 @@ def delete_policy(policy_id):
         db.session.rollback()
         return jsonify({'error': str(e)}), 500
 
+# --- ROUTES GESTION UTILISATEURS (ADMIN, AVEC PAGINATION) ---
 
-# --- ROUTE LOGS D'AUDIT ---
+@api_bp.route('/users/', methods=['GET'])
+@jwt_required()
+@role_required('Administrateur Réseau')
+def get_users():
+    """Récupère la liste paginée de tous les utilisateurs."""
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 10, type=int)
+    
+    pagination = User.query.order_by(User.username.asc()).paginate(page=page, per_page=per_page, error_out=False)
+    users = pagination.items
+    
+    return jsonify({
+        'items': [user.to_dict() for user in users],
+        'total_items': pagination.total,
+        'total_pages': pagination.pages,
+        'current_page': pagination.page
+    })
+
+@api_bp.route('/users/', methods=['POST'])
+@jwt_required()
+@role_required('Administrateur Réseau')
+def create_user():
+    """Crée un nouvel utilisateur (logique déplacée depuis /auth/register)."""
+    data = request.get_json()
+    if not data or not all(k in data for k in ['username', 'password', 'role_name']):
+        return jsonify({'error': 'Les champs username, password et role_name sont requis'}), 400
+
+    if User.query.filter_by(username=data['username']).first():
+        return jsonify({'error': 'Ce nom d\'utilisateur existe déjà'}), 400
+
+    role = Role.query.filter_by(name=data['role_name']).first()
+    if not role:
+        return jsonify({'error': f"Le rôle '{data['role_name']}' n'existe pas."}), 400
+
+    new_user = User(username=data['username'], role=role)
+    new_user.set_password(data['password'])
+    db.session.add(new_user)
+    db.session.commit()
+    
+    log_audit('CREATE_USER', f'Utilisateur "{new_user.username}" créé avec le rôle "{role.name}"', 'USER', new_user.id)
+    return jsonify(new_user.to_dict()), 201
+
+@api_bp.route('/users/<int:user_id>', methods=['PUT'])
+@jwt_required()
+@role_required('Administrateur Réseau')
+def update_user(user_id):
+    """Met à jour le rôle et/ou le mot de passe d'un utilisateur."""
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    
+    if not data:
+        return jsonify({'error': 'Données manquantes'}), 400
+    
+    # Mise à jour du rôle
+    if 'role_name' in data and data['role_name'] != (user.role.name if user.role else None):
+        role = Role.query.filter_by(name=data['role_name']).first()
+        if not role:
+            return jsonify({'error': f"Le rôle '{data['role_name']}' est invalide"}), 404
+        user.role = role
+        log_audit('UPDATE_USER_ROLE', f'Le rôle de "{user.username}" a été changé en "{role.name}"', 'USER', user.id)
+
+    # Mise à jour du mot de passe (si fourni et non vide)
+    if 'password' in data and data['password']:
+        user.set_password(data['password'])
+        log_audit('UPDATE_USER_PASSWORD', f'Le mot de passe de "{user.username}" a été changé', 'USER', user.id)
+    
+    db.session.commit()
+    return jsonify(user.to_dict())
+
+@api_bp.route('/users/<int:user_id>', methods=['DELETE'])
+@jwt_required()
+@role_required('Administrateur Réseau')
+def delete_user(user_id):
+    """Supprime un utilisateur."""
+    current_user_id = int(get_jwt_identity())
+    if user_id == current_user_id:
+        return jsonify({'error': 'Vous ne pouvez pas supprimer votre propre compte'}), 403
+
+    user = User.query.get_or_404(user_id)
+    username = user.username
+    db.session.delete(user)
+    db.session.commit()
+    
+    log_audit('DELETE_USER', f'L\'utilisateur "{username}" (ID: {user_id}) a été supprimé', 'USER', user_id)
+    return jsonify({'message': f'Utilisateur "{username}" supprimé avec succès'})
+
+
+# --- ROUTE POUR LES RÔLES ---
+
+@api_bp.route('/roles/', methods=['GET'])
+@jwt_required()
+@role_required('Administrateur Réseau', 'Opérateur Réseau')
+def get_roles():
+    """Récupère la liste de tous les rôles disponibles."""
+    roles = Role.query.all()
+    return jsonify([role.to_dict() for role in roles])
+
+
+# --- ROUTE LOGS D'AUDIT (AVEC PAGINATION) ---
 @api_bp.route('/audit-logs', methods=['GET'])
 @jwt_required()
 @role_required('Auditeur', 'Administrateur Réseau')
 def get_audit_logs():
-    logs = AuditLog.query.order_by(AuditLog.timestamp.desc()).all()
-    return jsonify([log.to_dict() for log in logs])
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 20, type=int) # On peut afficher plus de logs par page
     
+    pagination = AuditLog.query.order_by(AuditLog.timestamp.desc()).paginate(page=page, per_page=per_page, error_out=False)
+    logs = pagination.items
+    
+    return jsonify({
+        'items': [log.to_dict() for log in logs],
+        'total_items': pagination.total,
+        'total_pages': pagination.pages,
+        'current_page': pagination.page
+    })

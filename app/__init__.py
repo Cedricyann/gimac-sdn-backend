@@ -10,7 +10,9 @@ migrate = Migrate()
 
 def create_app():
     app = Flask(__name__)
-    CORS(app)
+    
+    # ❌ ANCIENNE CONFIGURATION SUPPRIMÉE
+    # CORS(app) 
 
     app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get("DATABASE_URL")
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
@@ -19,7 +21,15 @@ def create_app():
     db.init_app(app)
     migrate.init_app(app, db)
     jwt = JWTManager(app)
-    CORS(app)
+
+    # ✅ NOUVELLE CONFIGURATION CORS
+    # Applique des règles CORS spécifiques aux routes de l'API et de l'authentification.
+    # Ceci autorisera explicitement les requêtes cross-origin avec des en-têtes
+    # comme 'Authorization', ce qui est nécessaire pour JWT.
+    CORS(app, resources={
+        r"/api/*": {"origins": "*"},
+        r"/auth/*": {"origins": "*"}
+    }, supports_credentials=True)
 
     from .models import TokenBlocklist
     
@@ -29,6 +39,7 @@ def create_app():
         token = TokenBlocklist.query.filter_by(jti=jti).first()
         return token is not None
 
+    # Enregistrement des blueprints
     from .routes import api_bp
     app.register_blueprint(api_bp)
     

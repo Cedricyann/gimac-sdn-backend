@@ -10,11 +10,9 @@ class Member(db.Model):
     nom = db.Column(db.String(80), unique=True, nullable=False)
     code = db.Column(db.String(10), unique=True, nullable=False)
     ip_simulee = db.Column(db.String(15), nullable=True)
-    # ✅ CHAMPS AJOUTÉS
-    status = db.Column(db.String(20), nullable=False, default='active') # 'active' ou 'inactive'
+    status = db.Column(db.String(20), nullable=False, default='active')
     date_created = db.Column(db.DateTime, default=datetime.utcnow)
 
-    # ✅ MÉTHODE to_dict MISE À JOUR
     def to_dict(self):
         return {
             "id": self.id,
@@ -24,8 +22,6 @@ class Member(db.Model):
             "status": self.status,
             "joinDate": self.date_created.isoformat()
         }
-
-# ... (le reste du fichier models.py reste inchangé) ...
 
 class SecurityPolicy(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -58,7 +54,6 @@ class VpnTunnel(db.Model):
     source_port = db.Column(db.Integer, nullable=True)
     destination_port = db.Column(db.Integer, nullable=True)
     date_created = db.Column(db.DateTime, default=datetime.utcnow)
-
     src_member_id = db.Column(db.Integer, db.ForeignKey('member.id'), nullable=False)
     dst_member_id = db.Column(db.Integer, db.ForeignKey('member.id'), nullable=False)
     src_member = db.relationship('Member', foreign_keys=[src_member_id])
@@ -88,6 +83,12 @@ class Role(db.Model):
 
     def __repr__(self):
         return f'<Role {self.name}>'
+        
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'name': self.name
+        }
 
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -102,6 +103,8 @@ class User(db.Model):
     two_factor_secret = db.Column(db.String(16), nullable=True)
     two_factor_enabled = db.Column(db.Boolean, default=False, nullable=False)
     preferences = db.Column(db.JSON, nullable=True)
+    date_created = db.Column(db.DateTime, default=datetime.utcnow)
+    last_login = db.Column(db.DateTime, nullable=True)
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
@@ -120,7 +123,9 @@ class User(db.Model):
             'phone_number': self.phone_number,
             'avatar_url': self.avatar_url,
             'preferences': self.preferences or {},
-            'two_factor_enabled': self.two_factor_enabled
+            'two_factor_enabled': self.two_factor_enabled,
+            'date_created': self.date_created.isoformat() if self.date_created else None,
+            'last_login': self.last_login.isoformat() if self.last_login else None
         }
 
 class FlowRule(db.Model):
@@ -129,7 +134,6 @@ class FlowRule(db.Model):
     protocol = db.Column(db.String(10), nullable=False)
     source_port = db.Column(db.String(50), nullable=True, default='*')
     dest_port = db.Column(db.String(50), nullable=True, default='*')
-    
     policy_id = db.Column(db.Integer, db.ForeignKey('security_policy.id'), nullable=False)
     policy = db.relationship('SecurityPolicy', backref=db.backref('rules', lazy=True, cascade="all, delete-orphan"))
 
