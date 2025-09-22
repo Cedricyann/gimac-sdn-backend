@@ -8,6 +8,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from .decorators import role_required
 from .utils import log_audit
 from datetime import datetime, timedelta
+import random
 
 api_bp = Blueprint('api_bp', __name__, url_prefix='/api')
 
@@ -54,6 +55,71 @@ def get_dashboard_stats():
 
     except Exception as e:
         return jsonify({'error': f'Erreur lors de la récupération des statistiques: {str(e)}'}), 500
+
+# --- ✅ NOUVELLES ROUTES POUR LE CONTRÔLEUR SDN ---
+
+@api_bp.route('/sdn/topology', methods=['GET'])
+@jwt_required()
+@role_required('Administrateur Réseau', 'Opérateur Réseau')
+def get_sdn_topology():
+    """
+    Récupère les données de topologie (commutateurs et liens) du contrôleur SDN.
+    """
+    sdn = FloodlightController()
+    switches_success, switches_data = sdn.get_switches()
+    links_success, links_data = sdn.get_links()
+
+    if not switches_success:
+        return jsonify({'error': 'Impossible de récupérer les commutateurs du contrôleur SDN'}), 500
+    
+    # Formater les nœuds pour React Flow
+    nodes = []
+    for i, s in enumerate(switches_data):
+        nodes.append({
+            'id': s['switchDPID'],
+            'position': {'x': (i % 3) * 200 + random.randint(-20, 20), 'y': (i // 3) * 150 + random.randint(-20, 20)},
+            'data': {'label': f"Switch {s['switchDPID'][-4:]}"}
+        })
+
+    # Formater les arêtes pour React Flow
+    edges = []
+    if links_success:
+        unique_edge_ids = set()
+        for i, link in enumerate(links_data):
+            source = link['src-switch']
+            target = link['dst-switch']
+            # Créer un identifiant unique pour l'arête pour éviter les doublons
+            edge_id = '-'.join(sorted([source, target]))
+            if edge_id not in unique_edge_ids:
+                edges.append({
+                    'id': f"edge-{i}",
+                    'source': source,
+                    'target': target
+                })
+                unique_edge_ids.add(edge_id)
+
+    return jsonify({'nodes': nodes, 'edges': edges})
+
+@api_bp.route('/sdn/flow-stats', methods=['GET'])
+@jwt_required()
+@role_required('Administrateur Réseau', 'Opérateur Réseau')
+def get_sdn_flow_stats():
+    """
+    Récupère les statistiques agrégées de trafic (octets cumulés) du contrôleur SDN.
+    """
+    sdn = FloodlightController()
+    success, data = sdn.get_flow_stats()
+
+    if not success:
+        return jsonify({'error': 'Impossible de récupérer les statistiques de flux'}), 500
+    
+    # Agréger les données: total d'octets par commutateur
+    traffic_stats = {}
+    for switch_dpid, switch_info in data.items():
+        total_bytes = sum(int(flow['byteCount']) for flow in switch_info.get('flows', []))
+        traffic_stats[f"Switch {switch_dpid[-4:]}"] = total_bytes
+
+    return jsonify(traffic_stats)
 
 
 # --- ROUTES MEMBRES (AVEC PAGINATION) ---
