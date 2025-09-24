@@ -9,6 +9,7 @@ from .decorators import role_required
 from .utils import log_audit
 from datetime import datetime, timedelta
 import random
+import logging
 
 api_bp = Blueprint('api_bp', __name__, url_prefix='/api')
 
@@ -276,12 +277,15 @@ def get_tunnels():
         'current_page': pagination.page
     })
 
+# vpn_orchestrator/routes.py
+
+# ... (les imports restent les mêmes, y compris 'import logging')
+
 @api_bp.route('/tunnels', methods=['POST'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau')
 def create_tunnel():
     data = request.get_json()
-    
     required_fields = ['nom', 'ipSource', 'ipDest']
     if not data or not all(k in data for k in required_fields):
         return jsonify({'error': f'Les champs {", ".join(required_fields)} sont requis'}), 400
@@ -291,70 +295,65 @@ def create_tunnel():
 
     src_member = Member.query.filter_by(ip_simulee=src_ip).first()
     dst_member = Member.query.filter_by(ip_simulee=dst_ip).first()
-    
     if not src_member or not dst_member:
-        return jsonify({'error': 'Membre avec IP source ou destination non trouvé'}), 404
+        return jsonify({'error': 'Membre avec IP source ou destination non trouvé dans la base de données'}), 404
 
     try:
         sdn = FloodlightController()
         success, hosts = sdn.get_hosts()
         if not success:
-            return jsonify({'error': 'Impossible de contacter le contrôleur SDN'}), 500
+            return jsonify({'error': f'Impossible de contacter le contrôleur SDN: {hosts}'}), 500
     except Exception as e:
+        logging.error(f"Exception lors de la connexion au contrôleur SDN: {e}")
         return jsonify({'error': f'Erreur de connexion au contrôleur SDN: {str(e)}'}), 500
 
     src_host = next((h for h in hosts if src_ip in h.get('ipv4', [])), None)
     dst_host = next((h for h in hosts if dst_ip in h.get('ipv4', [])), None)
 
-    if not src_host or not dst_host:
-        return jsonify({'error': 'Hôte source ou destination non découvert par le contrôleur'}), 404
+    if not src_host:
+        return jsonify({'error': f'Hôte source ({src_ip}) non découvert. Assurez-vous qu\'il est actif.'}), 404
+    if not dst_host:
+        return jsonify({'error': f'Hôte destination ({dst_ip}) non découvert. Assurez-vous qu\'il est actif.'}), 404
 
-    try:
-        switch_dpid = src_host['attachmentPoint'][0]['switchDPID']
-        src_port = src_host['attachmentPoint'][0]['port']
-        dst_port = dst_host['attachmentPoint'][0]['port']
-    except (KeyError, IndexError):
-        return jsonify({'error': 'Informations de connexion des hôtes incomplètes'}), 500
+    src_ap = src_host.get('attachmentPoint')
+    dst_ap = dst_host.get('attachmentPoint')
 
-    new_tunnel = VpnTunnel(
-        nom=data['nom'],
-        description=data.get('description'),
-        protocol=data.get('protocol', 'ANY').upper(),
-        source_port=data.get('sourcePort'),
-        destination_port=data.get('destPort'),
-        src_member_id=src_member.id,
-        dst_member_id=dst_member.id,
-        policy_id=data.get('policy_id') or None,
-        status='PENDING'
-    )
+    if not src_ap or not src_ap[0]:
+        return jsonify({'error': f'Point de connexion de l\'hôte source ({src_ip}) inconnu. Générez du trafic.'}), 500
+    if not dst_ap or not dst_ap[0]:
+        return jsonify({'error': f'Point de connexion de l\'hôte destination ({dst_ip}) inconnu. Générez du trafic.'}), 500
+
+    # ✅ CORRECTION FINALE : Utilisation de 'switch' au lieu de 'switchDPID'
+    src_switch = src_ap[0].get('switch')
+    src_port = src_ap[0].get('port')
+    dst_switch = dst_ap[0].get('switch')
+    dst_port = dst_ap[0].get('port')
+
+    if not all([src_switch, src_port, dst_switch, dst_port]):
+        return jsonify({'error': 'Données de connexion (switch/port) incomplètes dans la réponse du contrôleur.'}), 500
+
+    if src_switch != dst_switch:
+        return jsonify({'error': f'Création de tunnel entre switches différents non supportée (Source: {src_switch[-4:]}, Dest: {dst_switch[-4:]})'}), 400
+
+    switch_dpid = src_switch
+
+    new_tunnel = VpnTunnel(nom=data['nom'], description=data.get('description'), protocol=data.get('protocol', 'ANY').upper(), source_port=data.get('sourcePort'), destination_port=data.get('destPort'), src_member_id=src_member.id, dst_member_id=dst_member.id, policy_id=data.get('policy_id') or None, status='PENDING')
     db.session.add(new_tunnel)
     db.session.commit()
-
-    flow_forward = {
-        "switch": switch_dpid, "name": f"tun-{new_tunnel.id}-forward", "priority": "32768",
-        "ipv4_src": src_ip, "ipv4_dst": dst_ip, "eth_type": "0x0800", "actions": f"output={dst_port}"
-    }
-    flow_return = {
-        "switch": switch_dpid, "name": f"tun-{new_tunnel.id}-return", "priority": "32768",
-        "ipv4_src": dst_ip, "ipv4_dst": src_ip, "eth_type": "0x0800", "actions": f"output={src_port}"
-    }
-    
+    flow_forward = {"switch": switch_dpid, "name": f"tun-{new_tunnel.id}-forward", "priority": "32768", "ipv4_src": src_ip, "ipv4_dst": dst_ip, "eth_type": "0x0800", "actions": f"output={dst_port}"}
+    flow_return = {"switch": switch_dpid, "name": f"tun-{new_tunnel.id}-return", "priority": "32768", "ipv4_src": dst_ip, "ipv4_dst": src_ip, "eth_type": "0x0800", "actions": f"output={src_port}"}
     protocol_map = {'TCP': '6', 'UDP': '17', 'ICMP': '1'}
     if new_tunnel.protocol in protocol_map:
         flow_forward["nw_proto"] = protocol_map[new_tunnel.protocol]
         flow_return["nw_proto"] = protocol_map[new_tunnel.protocol]
-    
     if new_tunnel.source_port:
         flow_forward["tp_src"] = str(new_tunnel.source_port)
         flow_return["tp_dst"] = str(new_tunnel.source_port)
-        
     if new_tunnel.destination_port:
         flow_forward["tp_dst"] = str(new_tunnel.destination_port)
         flow_return["tp_src"] = str(new_tunnel.destination_port)
-    
     fwd_ok, _ = sdn.push_flow(flow_forward)
     ret_ok, _ = sdn.push_flow(flow_return)
-
     if fwd_ok and ret_ok:
         new_tunnel.status = 'ACTIVE'
         db.session.commit()
@@ -366,7 +365,6 @@ def create_tunnel():
         db.session.delete(new_tunnel)
         db.session.commit()
         return jsonify({'error': 'Échec de la configuration des règles de flux SDN'}), 500
-
 @api_bp.route('/tunnels/<int:tunnel_id>', methods=['GET'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau', 'Utilisateur Final')

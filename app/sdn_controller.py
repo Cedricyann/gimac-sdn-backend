@@ -10,32 +10,53 @@ class FloodlightController:
         """Initialise le contrôleur en définissant les endpoints de l'API."""
         self.controller_url = os.environ.get("FLOODLIGHT_URL", "http://192.168.80.140:8080")
         self.flow_pusher_endpoint = f"{self.controller_url}/wm/staticflowentrypusher/json"
-        self.device_manager_endpoint = f"{self.controller_url}/wm/device/"
+        self.device_manager_endpoint = f"{self.controller_url}/wm/device/all/json"
         # ✅ NOUVEAUX ENDPOINTS
         self.switches_endpoint = f"{self.controller_url}/wm/core/controller/switches/json"
         self.links_endpoint = f"{self.controller_url}/wm/topology/links/json"
         self.flow_stats_endpoint = f"{self.controller_url}/wm/core/switch/all/flow/json"
 
+    # vpn_orchestrator/sdn_controller.py
+
+# ... (le reste de votre classe FloodlightController)
+
     def get_hosts(self):
-        # ... (votre méthode existante)
+        """
+        Récupère la liste des hôtes/devices connectés au réseau via le contrôleur Floodlight.
+        La réponse de Floodlight est un objet, nous le transformons en liste.
+        """
         print(f"INFO: Tentative de récupération des hôtes depuis {self.device_manager_endpoint}")
         try:
-            response = requests.get(self.device_manager_endpoint, timeout=5)
-            response.raise_for_status()
-            hosts = response.json()
-            if not isinstance(hosts, list):
-                print(f"ERREUR: La réponse du contrôleur SDN n'est pas une liste d'hôtes valide. Réponse reçue: {hosts}")
-                return False, "Format de réponse invalide du contrôleur"
-            print(f"INFO: {len(hosts)} hôte(s) découvert(s) avec succès par le contrôleur SDN.")
-            return True, hosts
+            # On utilise un timeout un peu plus long pour être sûr
+            response = requests.get(self.device_manager_endpoint, timeout=10)
+            response.raise_for_status() # Lève une exception pour les erreurs HTTP (4xx, 5xx)
+            
+            # La réponse de Floodlight est un dictionnaire/objet
+            devices_data = response.json()
+            
+            # Validation que la réponse est bien un dictionnaire
+            if not isinstance(devices_data, dict):
+                print(f"ERREUR: La réponse du contrôleur n'est pas un dictionnaire d'hôtes valide. Reçue: {devices_data}")
+                return False, "Format de réponse invalide du contrôleur (attendu: dictionnaire)"
+
+            # On transforme le dictionnaire des appareils en une liste plate
+            # C'est la correction clé : on prend les valeurs du dictionnaire
+            all_hosts = []
+            for device_list in devices_data.values():
+                if isinstance(device_list, list):
+                    all_hosts.extend(device_list)
+
+            print(f"INFO: {len(all_hosts)} hôte(s) découvert(s) avec succès.")
+            return True, all_hosts
+
         except requests.exceptions.Timeout:
             print(f"ERREUR: Le contrôleur SDN à l'adresse {self.controller_url} n'a pas répondu à temps.")
             return False, "Timeout lors de la connexion au contrôleur SDN"
         except requests.exceptions.RequestException as e:
             print(f"ERREUR: Impossible de récupérer les hôtes du contrôleur SDN. Erreur: {e}")
             return False, str(e)
-        except ValueError as e:
-            print(f"ERREUR: Impossible de décoder la réponse JSON du contrôleur SDN. Réponse: {response.text}")
+        except ValueError: # Erreur de décodage JSON
+            print(f"ERREUR: Impossible de décoder la réponse JSON du contrôleur. Réponse: {response.text}")
             return False, "Réponse JSON invalide du contrôleur"
 
     def push_flow(self, flow_data):
