@@ -50,6 +50,8 @@ class VpnTunnel(db.Model):
     nom = db.Column(db.String(80), unique=True, nullable=False)
     status = db.Column(db.String(20), nullable=False, default='INACTIVE')
     description = db.Column(db.String(255), nullable=True)
+    tunnel_type = db.Column(db.String(30), nullable=False, default='FLOW_BASED')
+    vni = db.Column(db.Integer, nullable=True)
     protocol = db.Column(db.String(10), nullable=True, default='ANY')
     source_port = db.Column(db.Integer, nullable=True)
     destination_port = db.Column(db.Integer, nullable=True)
@@ -58,6 +60,7 @@ class VpnTunnel(db.Model):
     dst_member_id = db.Column(db.Integer, db.ForeignKey('member.id'), nullable=False)
     src_member = db.relationship('Member', foreign_keys=[src_member_id])
     dst_member = db.relationship('Member', foreign_keys=[dst_member_id])
+    tunnel_flows = db.relationship('TunnelFlow', backref='tunnel', lazy=True, cascade="all, delete-orphan")
     policy_id = db.Column(db.Integer, db.ForeignKey('security_policy.id'), nullable=True)
     policy = db.relationship('SecurityPolicy', backref='tunnels')
 
@@ -67,6 +70,8 @@ class VpnTunnel(db.Model):
             "nom": self.nom,
             "status": self.status,
             "description": self.description,
+            "tunnel_type": self.tunnel_type,
+            "vni": self.vni,      
             "protocol": self.protocol,
             "sourcePort": self.source_port,
             "destPort": self.destination_port,
@@ -74,6 +79,28 @@ class VpnTunnel(db.Model):
             "source": self.src_member.to_dict(),
             "destination": self.dst_member.to_dict(),
             "policy_id": self.policy_id
+        }
+
+class TunnelFlow(db.Model):
+    """
+    Représente une règle de flux spécifique qui compose un tunnel VPN.
+    Ceci lie l'objet abstrait VpnTunnel aux configurations réelles sur le réseau.
+    """
+    id = db.Column(db.Integer, primary_key=True)
+    flow_name = db.Column(db.String(255), nullable=False)
+    switch_dpid = db.Column(db.String(255), nullable=False)
+    flow_details = db.Column(db.JSON, nullable=False) # Stocke la règle de flux complète
+    
+    # Clé étrangère pour lier ce flux à un tunnel
+    tunnel_id = db.Column(db.Integer, db.ForeignKey('vpn_tunnel.id'), nullable=False)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "flow_name": self.flow_name,
+            "switch_dpid": self.switch_dpid,
+            "flow_details": self.flow_details,
+            "tunnel_id": self.tunnel_id
         }
 
 class Role(db.Model):

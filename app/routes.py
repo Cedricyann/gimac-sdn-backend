@@ -1,17 +1,182 @@
 # vpn_orchestrator/routes.py
 
 from flask import Blueprint, request, jsonify
-from .models import Member, SecurityPolicy, VpnTunnel, User, Role, FlowRule, AuditLog
+from .models import Member, SecurityPolicy, VpnTunnel, User, Role, FlowRule, AuditLog, TunnelFlow
 from . import db
-from .sdn_controller import FloodlightController
+from .sdn_controller import OpenDaylightController
 from flask_jwt_extended import get_jwt_identity, jwt_required
 from .decorators import role_required
 from .utils import log_audit
 from datetime import datetime, timedelta
 import random
 import logging
+import json
+from .pathfinder import find_shortest_path
 
+
+def extract_port_number(port_value):
+    """
+    Extrait le numÃ©ro de port depuis une valeur Floodlight.
+    
+    Exemples:
+        "s1-eth1" -> 1
+        "2" -> 2
+        2 -> 2
+        "eth3" -> 3
+    
+    Args:
+        port_value: Valeur du port (string ou int)
+        
+    Returns:
+        int: NumÃ©ro du port
+    """
+    if isinstance(port_value, int):
+        return port_value
+    
+    if isinstance(port_value, str):
+        # Cas 1: Format "sX-ethY" -> extraire Y
+        if '-eth' in port_value:
+            try:
+                return int(port_value.split('-eth')[1])
+            except (IndexError, ValueError):
+                pass
+        
+        # Cas 2: Format "ethY" -> extraire Y
+        if 'eth' in port_value:
+            try:
+                return int(port_value.replace('eth', ''))
+            except ValueError:
+                pass
+        
+        # Cas 3: C'est dÃ©jÃ  un nombre en string
+        try:
+            return int(port_value)
+        except ValueError:
+            pass
+    
+    # Si rien ne fonctionne, logger et retourner None
+    logging.error(f"Impossible d'extraire un numÃ©ro de port depuis: {port_value}")
+    return None
+
+
+def normalize_flow_rule(flow_dict):
+    """Normalise les types des champs d'une rÃ¨gle de flux."""
+    normalized = flow_dict.copy()
+    
+    # Champs qui doivent Ãªtre des integers
+    int_fields = ['priority', 'in_port', 'nw_proto', 'tp_src', 'tp_dst']
+    for field in int_fields:
+        if field in normalized and normalized[field] is not None:
+            try:
+                normalized[field] = int(normalized[field])
+            except (ValueError, TypeError):
+                logging.warning(f"Impossible de convertir {field}={normalized[field]} en integer")
+                del normalized[field]
+    
+    # Normaliser output dans actions
+    if 'actions' in normalized and normalized['actions']:
+        if normalized['actions'].startswith('output='):
+            try:
+                port = int(normalized['actions'].split('=')[1])
+                normalized['actions'] = f"output={port}"
+            except (ValueError, IndexError):
+                pass
+    
+    return normalized
+
+def normalize_deny_flow(flow_rules, tunnel_id, ingress_dpid_fwd, start_switch_port, src_ip, dst_ip):
+    """
+    GÃ©nÃ¨re un ensemble de flux pour une politique contenant des rÃ¨gles REFUSER (DENY).
+    Retourne la liste complÃ¨te des flux de sÃ©curitÃ©.
+    """
+    flows_to_add = []
+    protocol_map = {'TCP': 6, 'UDP': 17, 'ICMP': 1}
+    
+    # 1. Traiter chaque rÃ¨gle REFUSER (la prioritÃ© est Ã©levÃ©e pour garantir le blocage)
+    for rule in flow_rules:
+        action = rule.action.upper()
+        if action in ['DENY', 'REFUSER']:
+            
+            # Uniquement si le protocole est spÃ©cifiÃ© (TCP/UDP/ICMP)
+            if rule.protocol in protocol_map:
+                protocol_id = protocol_map[rule.protocol]
+                
+                # --- A. CrÃ©ation du flux DROP (haute prioritÃ©) ---
+                flow_drop = {
+                    "switch": ingress_dpid_fwd,
+                    "name": f"tun{tunnel_id}-fwd-deny-spec-{rule.id}",
+                    "priority": 44000, # PrioritÃ© pour le DENY spÃ©cifique
+                    "in_port": start_switch_port,
+                    "eth_type": 2048, # IPv4 dÃ©cimal (pour compatibilitÃ© Floodlight)
+                    "ipv4_src": src_ip,
+                    "ipv4_dst": dst_ip,
+                    "actions": "" # Action DROP/REFUSER
+                }
+                
+                # Ajout du protocole spÃ©cifique pour que le DROP ne soit pas ALL IP
+                if protocol_id != 1: # Si ce n'est pas ICMP (TCP/UDP)
+                    flow_drop["nw_proto"] = protocol_id
+                    
+                # Ajout des ports (si spÃ©cifiÃ©s)
+                if rule.source_port and rule.source_port != '*':
+                    flow_drop["tp_src"] = int(rule.source_port)
+                if rule.dest_port and rule.dest_port != '*':
+                    flow_drop["tp_dst"] = int(rule.dest_port)
+                
+                flows_to_add.append(flow_drop)
+                
+    # 2. Ajouter la rÃ¨gle FORWARD ALL IP restante (prioritÃ© infÃ©rieure)
+    # Ceci garantit que le trafic non matchÃ© par les DENY spÃ©cifiques passe.
+    flows_to_add.append({
+        "switch": ingress_dpid_fwd,
+        "name": f"tun{tunnel_id}-fwd-allow-default",
+        "priority": 43000, # PrioritÃ© juste infÃ©rieure Ã  44000
+        "in_port": start_switch_port,
+        "eth_type": 2048,
+        "ipv4_src": src_ip,
+        "ipv4_dst": dst_ip,
+        "actions": f"output={get_link_port(links, ingress_dpid_fwd, path[1]) if len(path) > 1 else end_switch_port}"
+    })
+    
+    return flows_to_add
+
+def normalize_dpid(dpid_str):
+    """Convertit le DPID d'un format OpenDaylight (ex: 'openflow:1') au format 16-hex (ex: '0000000000000001')."""
+    if isinstance(dpid_str, str) and dpid_str.startswith('openflow:'):
+        try:
+            dpid_int = int(dpid_str.split(':')[-1])
+            # Retourne le format 16-hex (ex: 0000000000000001)
+            return f"{dpid_int:016x}" 
+        except ValueError:
+            logging.warning(f"Impossible de normaliser le DPID: {dpid_str}")
+            return dpid_str
+    return dpid_str
+
+def get_link_port(links, src_dpid, dst_dpid):
+    """
+    Trouve le port de sortie sur src_dpid qui mÃ¨ne Ã  dst_dpid.
+    """
+    for link in links:
+        if link['src-switch'] == src_dpid and link['dst-switch'] == dst_dpid:
+            return extract_port_number(link['src-port'])
+        if link['src-switch'] == dst_dpid and link['dst-switch'] == src_dpid:
+            return extract_port_number(link['dst-port'])
+    return None
 api_bp = Blueprint('api_bp', __name__, url_prefix='/api')
+
+
+@api_bp.route('/sdn/test-discovery', methods=['GET'])
+@jwt_required()
+def test_discovery():
+    sdn = OpenDaylightController()
+    switches_ok, switches = sdn.get_switches()
+    links_ok, links = sdn.get_links()
+    return jsonify({
+        'switches': {'success': switches_ok, 'count': len(switches)},
+        'links': {'success': links_ok, 'count': len(links)},
+        'data': {'switches': switches[:3], 'links': links[:3]}
+    })
+
 
 # --- NOUVELLE ROUTE POUR LES STATISTIQUES DU TABLEAU DE BORD ---
 @api_bp.route('/dashboard/stats', methods=['GET'])
@@ -25,25 +190,25 @@ def get_dashboard_stats():
         # 1. Tunnels Actifs
         active_tunnels_count = VpnTunnel.query.filter_by(status='ACTIVE').count()
 
-        # 2. Commutateurs en ligne (via le contrôleur SDN)
+        # 2. Commutateurs en ligne (via le contrÃ´leur SDN)
         switches_online_count = 0
         try:
-            sdn = FloodlightController()
+            sdn = OpenDaylightController()
             success, hosts = sdn.get_hosts()
             if success and hosts:
-                # Compte le nombre de switchs uniques auxquels les hôtes sont connectés
+                # Compte le nombre de switchs uniques auxquels les hÃ´tes sont connectÃ©s
                 switches_online_count = len(set(h['attachmentPoint'][0]['switchDPID'] for h in hosts if h.get('attachmentPoint')))
         except Exception:
-            # En cas d'échec de connexion au contrôleur, on retourne 0
+            # En cas d'Ã©chec de connexion au contrÃ´leur, on retourne 0
             switches_online_count = 0
 
-        # 3. Trafic Agrégé (SIMULÉ)
-        # NOTE : Le modèle de données actuel ne suit pas le trafic.
-        # Nous simulons cette valeur pour la démo.
+        # 3. Trafic AgrÃ©gÃ© (SIMULÃ‰)
+        # NOTE : Le modÃ¨le de donnÃ©es actuel ne suit pas le trafic.
+        # Nous simulons cette valeur pour la dÃ©mo.
         aggregate_traffic = 2.4 # Gbps (valeur statique pour l'exemple)
 
-        # 4. Alertes Actives (SIMULÉ)
-        # NOTE : Il n'y a pas d'entité "Alerte" dans les modèles.
+        # 4. Alertes Actives (SIMULÃ‰)
+        # NOTE : Il n'y a pas d'entitÃ© "Alerte" dans les modÃ¨les.
         # Nous simulons cette valeur.
         active_alerts_count = 3
 
@@ -57,45 +222,97 @@ def get_dashboard_stats():
     except Exception as e:
         return jsonify({'error': f'Erreur lors de la récupération des statistiques: {str(e)}'}), 500
 
-# --- ✅ NOUVELLES ROUTES POUR LE CONTRÔLEUR SDN ---
+# --- âœ… NOUVELLES ROUTES POUR LE CONTRÃ”LEUR SDN ---
 
 @api_bp.route('/sdn/topology', methods=['GET'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau')
 def get_sdn_topology():
     """
-    Récupère les données de topologie (commutateurs et liens) du contrôleur SDN.
+    RÃ©cupÃ¨re les donnÃ©es de topologie (commutateurs et liens) du contrÃ´leur SDN.
     """
-    sdn = FloodlightController()
+    # CORRECTION 2 : Utiliser OpenDaylightController
+    sdn = OpenDaylightController() 
     switches_success, switches_data = sdn.get_switches()
     links_success, links_data = sdn.get_links()
+    hosts_success, hosts_data = sdn.get_hosts()
 
     if not switches_success:
         return jsonify({'error': 'Impossible de récupérer les commutateurs du contrôleur SDN'}), 500
     
-    # Formater les nœuds pour React Flow
+    # Formater les nÅ“uds pour React Flow
     nodes = []
+    edges = []
+    # La mÃ©thode get_switches() dans ODLController doit renvoyer une liste de dicts avec 'switchDPID'
     for i, s in enumerate(switches_data):
         nodes.append({
             'id': s['switchDPID'],
             'position': {'x': (i % 3) * 200 + random.randint(-20, 20), 'y': (i // 3) * 150 + random.randint(-20, 20)},
-            'data': {'label': f"Switch {s['switchDPID'][-4:]}"}
+            'data': {'label': f"Switch {s['switchDPID'][-4:]}", 'type': 'switch'}
         })
 
-    # Formater les arêtes pour React Flow
-    edges = []
+    if hosts_success and hosts_data:
+        for i, host in enumerate(hosts_data):
+            # Définir raw_dpid au niveau de la boucle pour s'assurer qu'il existe avant la gestion d'erreur.
+            raw_dpid = "N/A" # Nouvelle ligne : valeur par défaut pour le débogage
+
+            try:
+                ip = host['ipv4'][0] 
+                
+                # Le DPID est au format ODL (ex: 'openflow:1')
+                raw_dpid = host['attachmentPoint'][0]['switch'] 
+                
+                # NORMALISER le DPID pour qu'il corresponde à l'ID de nœud du switch
+                dpid = normalize_dpid(raw_dpid) 
+                
+                # Chercher le nœud switch pour positionner l'hôte à proximité
+                switch_node = next((n for n in nodes if n['id'] == dpid), None)
+                
+                if switch_node:
+                    # Créer le nœud hôte
+                    host_node = {
+                        'id': ip,
+                        'position': {
+                            'x': switch_node['position']['x'] + 100, 
+                            'y': switch_node['position']['y'] + 50 
+                        }, 
+                        'data': {'label': f"Hôte\n{ip}", 'type': 'host'}
+                    }
+                    nodes.append(host_node)
+                    
+                    # CRÉATION DE L'ARÊTE HÔTE -> SWITCH
+                    edges.append({
+                        'id': f"edge-{ip}-{dpid}",
+                        'source': ip,
+                        'target': dpid, # Utilise le DPID normalisé (ex: '000...1')
+                        'type': 'host-link'
+                    })
+                else:
+                     logging.warning(f"Impossible de trouver un nœud switch correspondant pour l'hôte {ip} (DPID: {dpid}).")
+                
+            except (KeyError, IndexError, TypeError) as e:
+                # Cette erreur se produit si les clés 'ipv4' ou 'attachmentPoint' manquent dans la réponse ODL
+                logging.error(f"Erreur lors du formatage de l'hôte {raw_dpid}: {e}")
+                # Ne rien ajouter à nodes/edges si le parsing échoue pour cet hôte
+                continue # Passer à l'hôte suivant
+
+    # 3. FORMATTER LES LIENS INTER-SWITCH (EDGES)
     if links_success:
+        # ... (Le reste du code des liens inter-switch reste inchangé)
         unique_edge_ids = set()
         for i, link in enumerate(links_data):
             source = link['src-switch']
             target = link['dst-switch']
-            # Créer un identifiant unique pour l'arête pour éviter les doublons
             edge_id = '-'.join(sorted([source, target]))
             if edge_id not in unique_edge_ids:
+                label = f"{link['src-port']}/{link['dst-port']}"
+                
                 edges.append({
-                    'id': f"edge-{i}",
+                    'id': f"switch-edge-{i}",
                     'source': source,
-                    'target': target
+                    'target': target,
+                    'label': label,
+                    'type': 'switch-link'
                 })
                 unique_edge_ids.add(edge_id)
 
@@ -108,20 +325,21 @@ def get_sdn_flow_stats():
     """
     Récupère les statistiques agrégées de trafic (octets cumulés) du contrôleur SDN.
     """
-    sdn = FloodlightController()
-    success, data = sdn.get_flow_stats()
+    # CORRECTION 3 : Utiliser OpenDaylightController
+    sdn = OpenDaylightController() 
+    # La mÃ©thode get_flow_stats est maintenant implÃ©mentÃ©e (mÃªme si simulÃ©e) dans ODLController
+    success, data = sdn.get_flow_stats() 
 
     if not success:
         return jsonify({'error': 'Impossible de récupérer les statistiques de flux'}), 500
     
-    # Agréger les données: total d'octets par commutateur
+    # AgrÃ©ger les donnÃ©es: total d'octets par commutateur
     traffic_stats = {}
     for switch_dpid, switch_info in data.items():
         total_bytes = sum(int(flow['byteCount']) for flow in switch_info.get('flows', []))
         traffic_stats[f"Switch {switch_dpid[-4:]}"] = total_bytes
 
     return jsonify(traffic_stats)
-
 
 # --- ROUTES MEMBRES (AVEC PAGINATION) ---
 @api_bp.route('/members', methods=['GET'])
@@ -277,94 +495,395 @@ def get_tunnels():
         'current_page': pagination.page
     })
 
-# vpn_orchestrator/routes.py
+# --- NOUVELLE FONCTION POUR LE FORMAT ODL ---
+def create_odl_flow_payload(
+    tunnel_id, dpid, name, priority, in_port, out_port, src_ip, dst_ip, rule=None
+):
+    """
+    Construit le payload de flux au format YANG requis par OpenDaylight.
+    
+    Args:
+        tunnel_id (int): ID du tunnel.
+        dpid (str): DPID du switch.
+        name (str): Nom du flux.
+        priority (int): PrioritÃ© du flux.
+        in_port (int): Port d'entrÃ©e.
+        out_port (int): Port de sortie (None pour DENY/DROP).
+        src_ip (str): IP source.
+        dst_ip (str): IP destination.
+        rule (FlowRule, optional): RÃ¨gle de sÃ©curitÃ© BDD.
+    
+    Returns:
+        dict: Payload de flux ODL.
+    """
+    flow_id = f"tun{tunnel_id}-{name.split('-')[-1]}-{abs(priority)}"
 
-# ... (les imports restent les mêmes, y compris 'import logging')
+    flow_payload = {
+        "id": flow_id,
+        "flow-name": name,
+        "table_id": 0,
+        "priority": priority,
+        "match": {
+            # ODL requiert le format CIDR
+            "ipv4-source": f"{src_ip}/32",
+            "ipv4-destination": f"{dst_ip}/32",
+            "in-port": str(in_port),
+            "ethernet-match": {
+                "ethernet-type": {
+                    "type": 2048 # 0x0800 pour IPv4
+                }
+            }
+        },
+        "instructions": {
+            "instruction": []
+        }
+    }
+    
+    # --- 1. AJOUT DES MATCHES DE RÃˆGLE DE SÃ‰CURITÃ‰ (Couche 4) ---
+    if rule and rule.protocol:
+        protocol_map = {'TCP': 6, 'UDP': 17, 'ICMP': 1}
+        protocol_id = protocol_map.get(rule.protocol.upper())
+        
+        if protocol_id:
+            flow_payload['match']['ip-match'] = {"ip-protocol": protocol_id}
+
+            # Ports uniquement pour TCP et UDP
+            if protocol_id == 6 or protocol_id == 17:
+                port_match = {}
+                if rule.source_port and rule.source_port != '*':
+                    port_match[f"{rule.protocol.lower()}-source-port"] = int(rule.source_port)
+                if rule.dest_port and rule.dest_port != '*':
+                    port_match[f"{rule.protocol.lower()}-destination-port"] = int(rule.dest_port)
+
+                if port_match:
+                    flow_payload['match'][f"{rule.protocol.lower()}-match"] = port_match
+
+    # --- 2. AJOUT DES ACTIONS (ALLOW vs DENY) ---
+    if out_port is not None:
+        # ALLOW: Action de sortie vers le port spÃ©cifiÃ©
+        flow_payload['instructions']['instruction'].append({
+            "order": 0,
+            "apply-actions": {
+                "action": [
+                    {
+                        "order": 0,
+                        "output-action": {
+                            # ODL requiert le port en tant que chaÃ®ne
+                            "output-node-connector": str(out_port) 
+                        }
+                    }
+                ]
+            }
+        })
+    # else: DENY/DROP est implicite lorsque le bloc 'apply-actions' est omis ou vide.
+
+    # Ajout du flow_id pour la gestion (push_flow et delete_flow)
+    flow_obj_for_flask = {
+     'switch': dpid,
+     'flow_id': flow_id,
+     'flow_name': name,
+     'odl_payload': {
+        
+        "flow": [flow_payload] 
+      }
+    }
+
+    return flow_obj_for_flask
+
 
 @api_bp.route('/tunnels', methods=['POST'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau')
 def create_tunnel():
+    """
+    Crée un tunnel VPN avec politique de sécurité entre deux membres.
+    Implémente les règles de flux OpenDaylight avec priorités correctes.
+    """
+    
+    # ===== CONSTANTES DE PRIORITÉ =====
+    SECURITY_PRIORITY_DROP = 46000      # Règles DENY spécifiques (haute priorité)
+    SECURITY_PRIORITY_ALLOW = 45000     # Règles ALLOW spécifiques
+    SECURITY_PRIORITY_CATCHALL = 44000  # Règle par défaut (catch-all)
+    ROUTING_PRIORITY = 1000             # Flux de routage intermédiaire (basse priorité)
+    
+    # ===== VALIDATION DES DONNÉES D'ENTRÉE =====
     data = request.get_json()
-    required_fields = ['nom', 'ipSource', 'ipDest']
-    if not data or not all(k in data for k in required_fields):
+    required_fields = ['nom', 'ipSource', 'ipDest', 'tunnel_type', 'policy_id']
+    if not all(k in data for k in required_fields):
         return jsonify({'error': f'Les champs {", ".join(required_fields)} sont requis'}), 400
 
     src_ip = data['ipSource']
     dst_ip = data['ipDest']
+    policy_id = data.get('policy_id')
+    
+    # Vérifier que la politique existe
+    policy = SecurityPolicy.query.get(policy_id)
+    if not policy:
+        return jsonify({'error': f'Politique de sécurité avec ID {policy_id} non trouvée'}), 404
 
-    src_member = Member.query.filter_by(ip_simulee=src_ip).first()
-    dst_member = Member.query.filter_by(ip_simulee=dst_ip).first()
-    if not src_member or not dst_member:
-        return jsonify({'error': 'Membre avec IP source ou destination non trouvé dans la base de données'}), 404
+    # ===== ÉTAPE 1: DÉCOUVERTE DE LA TOPOLOGIE =====
+    sdn = OpenDaylightController()
+    hosts_ok, hosts = sdn.get_hosts()
+    links_ok, links = sdn.get_links()
+    switches_ok, switches = sdn.get_switches()
+    
+    # Validation de la découverte
+    if not hosts_ok or not links_ok:
+        return jsonify({'error': 'Impossible de récupérer les informations du contrôleur SDN ODL'}), 500
 
-    try:
-        sdn = FloodlightController()
-        success, hosts = sdn.get_hosts()
-        if not success:
-            return jsonify({'error': f'Impossible de contacter le contrôleur SDN: {hosts}'}), 500
-    except Exception as e:
-        logging.error(f"Exception lors de la connexion au contrôleur SDN: {e}")
-        return jsonify({'error': f'Erreur de connexion au contrôleur SDN: {str(e)}'}), 500
+    if not switches_ok or len(switches) < 2:
+        return jsonify({
+            'error': 'Le contrôleur SDN ne détecte pas assez de switches.',
+            'details': {
+                'switches_count': len(switches) if switches_ok else 0,
+                'links_count': len(links) if links_ok else 0
+            }
+        }), 503
 
+    # Trouver les hôtes source et destination
     src_host = next((h for h in hosts if src_ip in h.get('ipv4', [])), None)
     dst_host = next((h for h in hosts if dst_ip in h.get('ipv4', [])), None)
+    
+    if not src_host or not dst_host:
+        return jsonify({'error': 'Hôte source ou destination non découvert par le contrôleur'}), 404
 
-    if not src_host:
-        return jsonify({'error': f'Hôte source ({src_ip}) non découvert. Assurez-vous qu\'il est actif.'}), 404
-    if not dst_host:
-        return jsonify({'error': f'Hôte destination ({dst_ip}) non découvert. Assurez-vous qu\'il est actif.'}), 404
+    # Extraire les informations de connexion
+    try:
+        start_switch_dpid = src_host['attachmentPoint'][0]['switch']
+        start_switch_port = extract_port_number(src_host['attachmentPoint'][0]['port'])
+        end_switch_dpid = dst_host['attachmentPoint'][0]['switch']
+        end_switch_port = extract_port_number(dst_host['attachmentPoint'][0]['port'])
+        
+        if start_switch_port is None or end_switch_port is None:
+            return jsonify({'error': 'Ports d\'attachement invalides'}), 500
+    except (KeyError, IndexError):
+        return jsonify({'error': 'Informations de connexion des hôtes incomplètes'}), 500
 
-    src_ap = src_host.get('attachmentPoint')
-    dst_ap = dst_host.get('attachmentPoint')
+    # ===== ÉTAPE 2: CALCUL DU CHEMIN =====
+    path = find_shortest_path(links, start_switch_dpid, end_switch_dpid)
+    if not path:
+        return jsonify({'error': 'Aucun chemin trouvé entre les switches'}), 404
+    
+    logging.info(f"Chemin calculé pour le tunnel '{data['nom']}': {' -> '.join([p[-4:] for p in path])}")
 
-    if not src_ap or not src_ap[0]:
-        return jsonify({'error': f'Point de connexion de l\'hôte source ({src_ip}) inconnu. Générez du trafic.'}), 500
-    if not dst_ap or not dst_ap[0]:
-        return jsonify({'error': f'Point de connexion de l\'hôte destination ({dst_ip}) inconnu. Générez du trafic.'}), 500
+    # ===== ÉTAPE 3: GÉNÉRATION DES RÈGLES DE FLUX =====
+    tunnel_id = random.randint(100, 999)
+    flows_to_push = []
+    
+    # ===== 3A. FLUX ALLER (src -> dst) =====
+    ingress_dpid_fwd = path[0]
+    output_port_fwd = end_switch_port if len(path) == 1 else get_link_port(links, ingress_dpid_fwd, path[1])
+    
+    if not output_port_fwd:
+        return jsonify({'error': f"Port de connexion introuvable entre {ingress_dpid_fwd[-4:]} et {path[1][-4:]}"}), 500
 
-    # ✅ CORRECTION FINALE : Utilisation de 'switch' au lieu de 'switchDPID'
-    src_switch = src_ap[0].get('switch')
-    src_port = src_ap[0].get('port')
-    dst_switch = dst_ap[0].get('switch')
-    dst_port = dst_ap[0].get('port')
+    # --- Règles de sécurité spécifiques (ALLOW/DENY) ---
+    for rule in policy.rules:
+        action = rule.action.upper()
+        is_allow = action in ['ALLOW', 'AUTORISER']
+        
+        priority = SECURITY_PRIORITY_ALLOW if is_allow else SECURITY_PRIORITY_DROP
+        out_port = output_port_fwd if is_allow else None  # None = DROP
+        
+        flow_obj = create_odl_flow_payload(
+            tunnel_id=tunnel_id,
+            dpid=ingress_dpid_fwd,
+            name=f"tun{tunnel_id}-fwd-{action.lower()}-{rule.id}",
+            priority=priority,
+            in_port=start_switch_port,
+            out_port=out_port,
+            src_ip=src_ip,
+            dst_ip=dst_ip,
+            rule=rule
+        )
+        flows_to_push.append(flow_obj)
+    
+    # --- Règle catch-all (par défaut = DROP) ---
+    flows_to_push.append(create_odl_flow_payload(
+        tunnel_id=tunnel_id,
+        dpid=ingress_dpid_fwd,
+        name=f"tun{tunnel_id}-fwd-security-catchall",
+        priority=SECURITY_PRIORITY_CATCHALL,
+        in_port=start_switch_port,
+        out_port=None,  # DROP par défaut
+        src_ip=src_ip,
+        dst_ip=dst_ip
+    ))
+    
+    # --- Règles de routage pour switches intermédiaires/sortie ---
+    if len(path) > 1:
+        for i, current_dpid in enumerate(path[1:], start=1):
+            input_port = get_link_port(links, current_dpid, path[i-1])
+            if not input_port:
+                return jsonify({'error': f"Port d'entrée introuvable sur {current_dpid[-4:]}"}), 500
+            
+            # Dernier switch : sortie vers l'hôte
+            if i == len(path) - 1:
+                flow_name = f"tun{tunnel_id}-fwd-out"
+                output_port = end_switch_port
+            # Switches intermédiaires
+            else:
+                output_port = get_link_port(links, current_dpid, path[i+1])
+                if not output_port:
+                    return jsonify({'error': f"Port de sortie introuvable sur {current_dpid[-4:]}"}), 500
+                flow_name = f"tun{tunnel_id}-fwd-mid-{i}"
+            
+            flows_to_push.append(create_odl_flow_payload(
+                tunnel_id=tunnel_id,
+                dpid=current_dpid,
+                name=flow_name,
+                priority=ROUTING_PRIORITY,
+                in_port=input_port,
+                out_port=output_port,
+                src_ip=src_ip,
+                dst_ip=dst_ip
+            ))
+    
+    # ===== 3B. FLUX RETOUR (dst -> src) =====
+    return_path = list(reversed(path))
+    ingress_dpid_ret = return_path[0]
+    output_port_ret = start_switch_port if len(return_path) == 1 else get_link_port(links, ingress_dpid_ret, return_path[1])
+    
+    if not output_port_ret:
+        return jsonify({'error': f"Port de connexion retour introuvable"}), 500
 
-    if not all([src_switch, src_port, dst_switch, dst_port]):
-        return jsonify({'error': 'Données de connexion (switch/port) incomplètes dans la réponse du contrôleur.'}), 500
+    # --- Règles de sécurité spécifiques RETOUR ---
+    for rule in policy.rules:
+        action = rule.action.upper()
+        is_allow = action in ['ALLOW', 'AUTORISER']
+        
+        priority = SECURITY_PRIORITY_ALLOW if is_allow else SECURITY_PRIORITY_DROP
+        out_port = output_port_ret if is_allow else None
+        
+        flow_obj = create_odl_flow_payload(
+            tunnel_id=tunnel_id,
+            dpid=ingress_dpid_ret,
+            name=f"tun{tunnel_id}-ret-{action.lower()}-{rule.id}",
+            priority=priority,
+            in_port=end_switch_port,
+            out_port=out_port,
+            src_ip=dst_ip,  # IPs inversées
+            dst_ip=src_ip,
+            rule=rule
+        )
+        flows_to_push.append(flow_obj)
+    
+    # --- Règle catch-all retour ---
+    flows_to_push.append(create_odl_flow_payload(
+        tunnel_id=tunnel_id,
+        dpid=ingress_dpid_ret,
+        name=f"tun{tunnel_id}-ret-deny-default",
+        priority=SECURITY_PRIORITY_CATCHALL,
+        in_port=end_switch_port,
+        out_port=None,
+        src_ip=dst_ip,
+        dst_ip=src_ip
+    ))
+    
+    # --- Règles de routage retour ---
+    if len(return_path) > 1:
+        for i, current_dpid in enumerate(return_path[1:], start=1):
+            input_port = get_link_port(links, current_dpid, return_path[i-1])
+            if not input_port:
+                return jsonify({'error': f"Port d'entrée retour introuvable"}), 500
+            
+            if i == len(return_path) - 1:
+                flow_name = f"tun{tunnel_id}-ret-out"
+                output_port = start_switch_port
+            else:
+                output_port = get_link_port(links, current_dpid, return_path[i+1])
+                if not output_port:
+                    return jsonify({'error': f"Port de sortie retour introuvable"}), 500
+                flow_name = f"tun{tunnel_id}-ret-mid-{i}"
+            
+            flows_to_push.append(create_odl_flow_payload(
+                tunnel_id=tunnel_id,
+                dpid=current_dpid,
+                name=flow_name,
+                priority=ROUTING_PRIORITY,
+                in_port=input_port,
+                out_port=output_port,
+                src_ip=dst_ip,
+                dst_ip=src_ip
+            ))
 
-    if src_switch != dst_switch:
-        return jsonify({'error': f'Création de tunnel entre switches différents non supportée (Source: {src_switch[-4:]}, Dest: {dst_switch[-4:]})'}), 400
+    # ===== ÉTAPE 4: SAUVEGARDE EN BASE DE DONNÉES =====
+    src_member = Member.query.filter_by(ip_simulee=src_ip).first()
+    dst_member = Member.query.filter_by(ip_simulee=dst_ip).first()
+    
+    if not src_member or not dst_member:
+        return jsonify({'error': 'Membres non trouvés dans la BDD pour les IPs fournies'}), 404
 
-    switch_dpid = src_switch
+    new_tunnel = VpnTunnel(
+        nom=data['nom'],
+        description=data.get('description'),
+        tunnel_type=data['tunnel_type'],
+        vni=data.get('vni'),
+        src_member_id=src_member.id,
+        dst_member_id=dst_member.id,
+        policy_id=policy_id,
+        status='PENDING'
+    )
+    
+    # 🔧 CORRECTION: Utiliser 'flow_name' au lieu de 'flow-name'
+    for flow_obj in flows_to_push:
+        tunnel_flow = TunnelFlow(
+            flow_name=flow_obj['flow_name'],  # ✅ CORRIGÉ
+            switch_dpid=flow_obj['switch'],
+            flow_details=flow_obj
+        )
+        new_tunnel.tunnel_flows.append(tunnel_flow)
+    
+    try:
+        db.session.add(new_tunnel)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        logging.error(f"Erreur BDD lors de la création du tunnel: {e}")
+        return jsonify({'error': f"Erreur de base de données : {str(e)}"}), 500
 
-    new_tunnel = VpnTunnel(nom=data['nom'], description=data.get('description'), protocol=data.get('protocol', 'ANY').upper(), source_port=data.get('sourcePort'), destination_port=data.get('destPort'), src_member_id=src_member.id, dst_member_id=dst_member.id, policy_id=data.get('policy_id') or None, status='PENDING')
-    db.session.add(new_tunnel)
-    db.session.commit()
-    flow_forward = {"switch": switch_dpid, "name": f"tun-{new_tunnel.id}-forward", "priority": "32768", "ipv4_src": src_ip, "ipv4_dst": dst_ip, "eth_type": "0x0800", "actions": f"output={dst_port}"}
-    flow_return = {"switch": switch_dpid, "name": f"tun-{new_tunnel.id}-return", "priority": "32768", "ipv4_src": dst_ip, "ipv4_dst": src_ip, "eth_type": "0x0800", "actions": f"output={src_port}"}
-    protocol_map = {'TCP': '6', 'UDP': '17', 'ICMP': '1'}
-    if new_tunnel.protocol in protocol_map:
-        flow_forward["nw_proto"] = protocol_map[new_tunnel.protocol]
-        flow_return["nw_proto"] = protocol_map[new_tunnel.protocol]
-    if new_tunnel.source_port:
-        flow_forward["tp_src"] = str(new_tunnel.source_port)
-        flow_return["tp_dst"] = str(new_tunnel.source_port)
-    if new_tunnel.destination_port:
-        flow_forward["tp_dst"] = str(new_tunnel.destination_port)
-        flow_return["tp_src"] = str(new_tunnel.destination_port)
-    fwd_ok, _ = sdn.push_flow(flow_forward)
-    ret_ok, _ = sdn.push_flow(flow_return)
-    if fwd_ok and ret_ok:
+    # ===== ÉTAPE 5: INSTALLATION DES FLUX SUR ODL =====
+    logging.info(f"Installation de {len(flows_to_push)} flux pour le tunnel {tunnel_id}")
+    
+    pushed_flows = []
+    success_overall = True
+    failed_flow_name = None
+    
+    for flow_obj in flows_to_push:
+        success, response = sdn.push_flow(flow_obj)
+        
+        if success:
+            pushed_flows.append(flow_obj['flow_name'])  # ✅ CORRIGÉ
+            logging.info(f"✓ Flux {flow_obj['flow_name']} installé")
+        else:
+            success_overall = False
+            failed_flow_name = flow_obj['flow_name']  # ✅ CORRIGÉ
+            logging.error(f"✗ Échec du flux {failed_flow_name}. Réponse: {response}")
+            break
+
+    # ===== ÉTAPE 6: FINALISATION =====
+    if success_overall:
         new_tunnel.status = 'ACTIVE'
         db.session.commit()
-        log_audit('CREATE_TUNNEL', f'Tunnel "{new_tunnel.nom}" créé', 'TUNNEL', new_tunnel.id)
+        log_audit('CREATE_TUNNEL', f'Tunnel "{new_tunnel.nom}" créé avec succès (ODL).', 'TUNNEL', new_tunnel.id)
         return jsonify(new_tunnel.to_dict()), 201
     else:
-        if fwd_ok: sdn.delete_flow(flow_forward['name'])
-        if ret_ok: sdn.delete_flow(flow_return['name'])
+        # ROLLBACK: Supprimer les flux déjà installés
+        logging.warning(f"Rollback: suppression de {len(pushed_flows)} flux installés")
+        for flow_name in pushed_flows:
+            flow_obj = next((f for f in flows_to_push if f['flow_name'] == flow_name), None)
+            if flow_obj:
+                sdn.delete_flow(flow_obj)
+        
+        # Supprimer le tunnel de la BDD
         db.session.delete(new_tunnel)
         db.session.commit()
-        return jsonify({'error': 'Échec de la configuration des règles de flux SDN'}), 500
+        
+        return jsonify({
+            'error': f"Échec de l'installation du flux '{failed_flow_name}' sur ODL. Rollback effectué."
+        }), 500
+        
+
 @api_bp.route('/tunnels/<int:tunnel_id>', methods=['GET'])
 @jwt_required()
 @role_required('Administrateur Réseau', 'Opérateur Réseau', 'Utilisateur Final')
@@ -408,19 +927,45 @@ def delete_tunnel(tunnel_id):
         tunnel = VpnTunnel.query.get_or_404(tunnel_id)
         tunnel_name = tunnel.nom
         
-        sdn = FloodlightController()
-        sdn.delete_flow(f"tun-{tunnel.id}-forward")
-        sdn.delete_flow(f"tun-{tunnel.id}-return")
+        sdn = OpenDaylightController()
         
-        if tunnel.policy_id:
-            policy = SecurityPolicy.query.get(tunnel.policy_id)
-            if policy and hasattr(policy, 'rules') and policy.rules:
-                for rule in policy.rules:
-                    sdn.delete_flow(f"tun-{tunnel.id}-allow-fwd-{rule.id}")
-                    sdn.delete_flow(f"tun-{tunnel.id}-allow-ret-{rule.id}")
+        # --- NOUVELLE LOGIQUE DE SUPPRESSION DES FLUX ---
+        
+        # Le tunnel contient la liste des objets TunnelFlow enregistrés lors de la création.
+        # Chaque TunnelFlow.flow_details est le dictionnaire complet que ODL a reçu.
+        
+        flows_to_delete = tunnel.tunnel_flows # SQLAlchemy charge la relation
+        
+        if flows_to_delete:
+            logging.info(f"Tentative de suppression de {len(flows_to_delete)} flux pour le tunnel {tunnel_id}")
+            
+            # Nous utilisons une boucle sur une COPIE de la liste si possible pour éviter
+            # les erreurs de mutation, bien que ce ne soit pas strictement nécessaire ici.
+            for flow_obj_bdd in list(flows_to_delete): 
+                # Le flow_details contient toutes les métadonnées nécessaires pour delete_flow
+                flow_data_to_send = flow_obj_bdd.flow_details
+                
+                # Supprimer le flux du contrôleur SDN
+                success, response = sdn.delete_flow(flow_data_to_send) 
+                
+                if not success:
+                    # Si ODL dit 404 (flux non existant), nous considérons la suppression comme réussie pour le réseau,
+                    # car l'objectif est que le flux ne soit plus là.
+                    if "data-missing" in response or "404" in response:
+                        logging.warning(f"Flux ODL {flow_data_to_send['flow_name']} n'existe plus sur ODL. Suppression BDD continue.")
+                        continue # Passe au flux suivant
+                    else:
+                        logging.error(f"ÉCHEC CRITIQUE de suppression du flux ODL {flow_data_to_send['flow_name']} : {response}")
+                        db.session.rollback()
+                        return jsonify({'error': f"Échec de la suppression du flux {flow_data_to_send['flow_name']} sur ODL."}), 500
+                
+                # Supprimer l'entrée TunnelFlow de la BDD (automatiquement via cascade)
+                # La cascade "all, delete-orphan" dans VpnTunnel gère cela via la suppression du tunnel.
 
+        # --- Fin de la suppression SDN ---
         db.session.delete(tunnel)
         db.session.commit()
+       
         
         log_audit(
             action='DELETE_TUNNEL',
@@ -428,9 +973,12 @@ def delete_tunnel(tunnel_id):
             resource_type='TUNNEL',
             resource_id=tunnel_id
         )
-        return jsonify({'success': f'Tunnel "{tunnel_name}" supprimé avec succès'})
+        return jsonify({'success': f'Tunnel "{tunnel_name}" supprimé avec succès'}), 200
+    
     except Exception as e:
+        # Ceci gère toutes les erreurs qui ne sont pas des échecs ODL (ex: erreur BDD, 404)
         db.session.rollback()
+        logging.error(f"Erreur inattendue lors de la suppression du tunnel {tunnel_id}: {str(e)}")
         return jsonify({'error': f'Erreur lors de la suppression: {str(e)}'}), 500
 
 @api_bp.route('/tunnels/<int:tunnel_id>/status', methods=['PUT'])
@@ -454,14 +1002,14 @@ def update_tunnel_status(tunnel_id):
         dst_member = Member.query.get(tunnel.dst_member_id)
         
         if not src_member or not dst_member:
-            return jsonify({'error': 'Membres associés au tunnel introuvables'}), 404
+            return jsonify({'error': 'Membres associÃ©s au tunnel introuvables'}), 404
 
         src_ip = src_member.ip_simulee
         dst_ip = dst_member.ip_simulee
         if not src_ip or not dst_ip:
              return jsonify({'error': 'Les membres associés au tunnel doivent avoir des IPs simulées'}), 400
 
-        sdn = FloodlightController()
+        sdn = OpenDaylightController()
         
         if new_status == 'ACTIVE':
             try:
@@ -478,8 +1026,8 @@ def update_tunnel_status(tunnel_id):
                 return jsonify({'error': 'Hôte source ou destination non découvert. Impossible de réactiver le tunnel.'}), 404
             
             try:
-                src_switch = src_host['attachmentPoint'][0]['switchDPID']
-                dst_switch = dst_host['attachmentPoint'][0]['switchDPID']
+                src_switch = src_host['attachmentPoint'][0]['switch']
+                dst_switch = dst_host['attachmentPoint'][0]['switch']
             
                 if src_switch != dst_switch:
                     return jsonify({'error': 'Réactivation de tunnel entre switches différents non supportée'}), 400
@@ -516,25 +1064,28 @@ def update_tunnel_status(tunnel_id):
             if not (success_fwd and success_ret):
                 if success_fwd: sdn.delete_flow(flow_forward['name'])
                 if success_ret: sdn.delete_flow(flow_return['name'])
-                return jsonify({'error': 'Échec de la réactivation du tunnel sur le réseau SDN'}), 500
+                return jsonify({'error': 'échec de la réactivation du tunnel sur le réseau SDN'}), 500
 
         elif new_status == 'INACTIVE':
-            sdn.delete_flow(f"tun-{tunnel.id}-forward")
-            sdn.delete_flow(f"tun-{tunnel.id}-return")
-
-            if tunnel.policy_id:
-                policy = SecurityPolicy.query.get(tunnel.policy_id)
-                if policy and hasattr(policy, 'rules') and policy.rules:
-                    for rule in policy.rules:
-                        sdn.delete_flow(f"tun-{tunnel.id}-allow-fwd-{rule.id}")
-                        sdn.delete_flow(f"tun-{tunnel.id}-allow-ret-{rule.id}")
-
+           # Utiliser les flux enregistrés en BDD pour garantir la correspondance exacte
+            flows_to_delete = tunnel.tunnel_flows
+            
+            for flow_obj_bdd in flows_to_delete:
+                flow_data_to_send = flow_obj_bdd.flow_details
+                
+                # Supprimer le flux du contrôleur SDN
+                success, response = sdn.delete_flow(flow_data_to_send)
+                
+                # Si la suppression d'un flux échoue, nous devons l'enregistrer mais continuer le nettoyage
+                if not success:
+                    logging.error(f"ÉCHEC de suppression ODL lors de la DÉSACTIVATION du flux {flow_data_to_send['flow_name']}. Réponse: {response}")
+                    #
         tunnel.status = new_status
         db.session.commit()
         
         log_audit(
             action='UPDATE_TUNNEL_STATUS',
-            details=f'Statut du tunnel "{tunnel.nom}" changé de {old_status} à {new_status}',
+            details=f'Statut du tunnel "{tunnel.nom}" changé de {old_status} à  {new_status}',
             resource_type='TUNNEL',
             resource_id=tunnel_id
         )
@@ -622,7 +1173,7 @@ def update_policy(policy_id):
     
     try:
         db.session.commit()
-        log_audit('UPDATE_POLICY', f'Politique de sécurité "{policy.nom}" mise à jour', 'POLICY', policy.id)
+        log_audit('UPDATE_POLICY', f'Politique de sécurité "{policy.nom}" mise à  jour', 'POLICY', policy.id)
         return jsonify(policy.to_dict(include_rules=True)), 200
     except Exception as e:
         db.session.rollback()
@@ -653,7 +1204,7 @@ def delete_policy(policy_id):
 @jwt_required()
 @role_required('Administrateur Réseau')
 def get_users():
-    """Récupère la liste paginée de tous les utilisateurs."""
+    """RÃ©cupÃ¨re la liste paginÃ©e de tous les utilisateurs."""
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 10, type=int)
     
@@ -671,13 +1222,13 @@ def get_users():
 @jwt_required()
 @role_required('Administrateur Réseau')
 def create_user():
-    """Crée un nouvel utilisateur (logique déplacée depuis /auth/register)."""
+    """CrÃ©e un nouvel utilisateur (logique dÃ©placÃ©e depuis /auth/register)."""
     data = request.get_json()
     if not data or not all(k in data for k in ['username', 'password', 'role_name']):
         return jsonify({'error': 'Les champs username, password et role_name sont requis'}), 400
 
     if User.query.filter_by(username=data['username']).first():
-        return jsonify({'error': 'Ce nom d\'utilisateur existe déjà'}), 400
+        return jsonify({'error': 'Ce nom d\'utilisateur existe déjà '}), 400
 
     role = Role.query.filter_by(name=data['role_name']).first()
     if not role:
@@ -695,14 +1246,14 @@ def create_user():
 @jwt_required()
 @role_required('Administrateur Réseau')
 def update_user(user_id):
-    """Met à jour le rôle et/ou le mot de passe d'un utilisateur."""
+    """Met à  jour le rôle et/ou le mot de passe d'un utilisateur."""
     user = User.query.get_or_404(user_id)
     data = request.get_json()
     
     if not data:
         return jsonify({'error': 'Données manquantes'}), 400
     
-    # Mise à jour du rôle
+    # Mise Ã  jour du rÃ´le
     if 'role_name' in data and data['role_name'] != (user.role.name if user.role else None):
         role = Role.query.filter_by(name=data['role_name']).first()
         if not role:
@@ -710,7 +1261,7 @@ def update_user(user_id):
         user.role = role
         log_audit('UPDATE_USER_ROLE', f'Le rôle de "{user.username}" a été changé en "{role.name}"', 'USER', user.id)
 
-    # Mise à jour du mot de passe (si fourni et non vide)
+    # Mise Ã  jour du mot de passe (si fourni et non vide)
     if 'password' in data and data['password']:
         user.set_password(data['password'])
         log_audit('UPDATE_USER_PASSWORD', f'Le mot de passe de "{user.username}" a été changé', 'USER', user.id)
@@ -736,13 +1287,13 @@ def delete_user(user_id):
     return jsonify({'message': f'Utilisateur "{username}" supprimé avec succès'})
 
 
-# --- ROUTE POUR LES RÔLES ---
+# --- ROUTE POUR LES RÃ”LES ---
 
 @api_bp.route('/roles/', methods=['GET'])
 @jwt_required()
-@role_required('Administrateur Réseau', 'Opérateur Réseau')
+@role_required('Administrateur Réseau', 'Operateur Réseau')
 def get_roles():
-    """Récupère la liste de tous les rôles disponibles."""
+    """RÃ©cupÃ¨re la liste de tous les rÃ´les disponibles."""
     roles = Role.query.all()
     return jsonify([role.to_dict() for role in roles])
 
@@ -764,3 +1315,53 @@ def get_audit_logs():
         'total_pages': pagination.pages,
         'current_page': pagination.page
     })
+
+@api_bp.route('/sdn/diagnostic', methods=['GET'])
+@jwt_required()
+@role_required('Administrateur Réseau') # Rôle Corrigé
+def sdn_diagnostic():
+    """
+    Endpoint de diagnostic pour tester la connexion et l'état de dÃ©couverte du contrÃ´leur ODL.
+    """
+    sdn = OpenDaylightController()
+    diagnostics = {
+        'controller_url': sdn.controller_url,
+        'connection_ok': False,
+        'switches': {'ok': False, 'count': 0, 'error': None},
+        'topology': {'ok': False, 'links_count': 0, 'error': None},
+        'hosts': {'ok': False, 'count': 0, 'error': None},
+    }
+
+    # Test 1: Switches
+    try:
+        sw_ok, sw_data = sdn.get_switches()
+        diagnostics['switches']['ok'] = sw_ok
+        diagnostics['switches']['count'] = len(sw_data) if sw_ok and isinstance(sw_data, list) else 0
+        diagnostics['connection_ok'] = sw_ok
+        if not sw_ok:
+            diagnostics['switches']['error'] = str(sw_data)[:100]
+    except Exception as e:
+        diagnostics['switches']['error'] = str(e)
+        
+    # Test 2: Topologie (liens)
+    try:
+        topo_ok, topo_data = sdn.get_links()
+        diagnostics['topology']['ok'] = topo_ok
+        diagnostics['topology']['links_count'] = len(topo_data) if topo_ok and isinstance(topo_data, list) else 0
+        if not topo_ok:
+            diagnostics['topology']['error'] = str(topo_data)[:100]
+    except Exception as e:
+        diagnostics['topology']['error'] = str(e)
+        
+    # Test 3: Hosts
+    try:
+        h_ok, h_data = sdn.get_hosts()
+        diagnostics['hosts']['ok'] = h_ok
+        diagnostics['hosts']['count'] = len(h_data) if h_ok and isinstance(h_data, list) else 0
+        if not h_ok:
+            diagnostics['hosts']['error'] = str(h_data)[:100]
+    except Exception as e:
+        diagnostics['hosts']['error'] = str(e)
+
+    status_code = 200 if diagnostics['connection_ok'] else 503
+    return jsonify(diagnostics), status_code

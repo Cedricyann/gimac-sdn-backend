@@ -11,7 +11,7 @@ services:
       - FLASK_ENV=development
       - DATABASE_URL=mysql+pymysql://user:password@db/gimac_db
       # On pointe directement vers l'IP du serveur du contrôleur
-      - FLOODLIGHT_URL=http://192.168.80.140:8080
+      - OPENDAYLIGHT_URL=http://192.168.80.137:8181
       - JWT_SECRET_KEY=votre_super_secret_personnel_et_complique_ici
     # Modifié pour attendre que la base de données soit "healthy"
     depends_on:
