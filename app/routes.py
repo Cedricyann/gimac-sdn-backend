@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 import random
 import logging
 import json
+import time
 from .pathfinder import find_shortest_path
 
 
@@ -606,9 +607,13 @@ def create_tunnel():
     SECURITY_PRIORITY_CATCHALL = 44000  # Règle par défaut (catch-all)
     ROUTING_PRIORITY = 1000             # Flux de routage intermédiaire (basse priorité)
     
+    logging.info(">>> Début de create_tunnel <<<")
     # ===== VALIDATION DES DONNÉES D'ENTRÉE =====
     data = request.get_json()
-    required_fields = ['nom', 'ipSource', 'ipDest', 'tunnel_type', 'policy_id']
+    tunnel_type = data.get('tunnel_type', 'FLOW_BASED')
+    required_fields = ['nom', 'ipSource', 'ipDest', 'policy_id']
+    if tunnel_type == 'VXLAN' and 'vni' not in data:
+        return jsonify({'error': 'Le champ `vni` est requis pour un tunnel VXLAN'}), 400
     if not all(k in data for k in required_fields):
         return jsonify({'error': f'Les champs {", ".join(required_fields)} sont requis'}), 400
 
@@ -624,6 +629,7 @@ def create_tunnel():
     # ===== ÉTAPE 1: DÉCOUVERTE DE LA TOPOLOGIE =====
     sdn = OpenDaylightController()
     hosts_ok, hosts = sdn.get_hosts()
+    logging.info(f"get_hosts terminé. Succès: {hosts_ok}. Nombre d'hôtes: {len(hosts) if hosts else 0}")
     links_ok, links = sdn.get_links()
     switches_ok, switches = sdn.get_switches()
     
@@ -641,7 +647,9 @@ def create_tunnel():
         }), 503
 
     # Trouver les hôtes source et destination
+    logging.info(f"Recherche de l'hôte source avec IP: {src_ip}")
     src_host = next((h for h in hosts if src_ip in h.get('ipv4', [])), None)
+    logging.info(f"Recherche de l'hôte destination avec IP: {dst_ip}")
     dst_host = next((h for h in hosts if dst_ip in h.get('ipv4', [])), None)
     
     if not src_host or not dst_host:
@@ -649,163 +657,275 @@ def create_tunnel():
 
     # Extraire les informations de connexion
     try:
-        start_switch_dpid = src_host['attachmentPoint'][0]['switch']
-        start_switch_port = extract_port_number(src_host['attachmentPoint'][0]['port'])
-        end_switch_dpid = dst_host['attachmentPoint'][0]['switch']
-        end_switch_port = extract_port_number(dst_host['attachmentPoint'][0]['port'])
         
+        logging.info("Début de l'extraction des points d'attachement...")
+        start_switch_dpid_raw = src_host.get('attachmentPoint', [{}])[0].get('switch')
+        start_switch_port_raw = src_host.get('attachmentPoint', [{}])[0].get('port')
+        end_switch_dpid_raw = dst_host.get('attachmentPoint', [{}])[0].get('switch')
+        end_switch_port_raw = dst_host.get('attachmentPoint', [{}])[0].get('port')
+
+        # ===> LOG IMMÉDIAT DES VALEURS BRUTES <===
+        logging.info(f"===> DPID BRUT SOURCE: '{start_switch_dpid_raw}' (Type: {type(start_switch_dpid_raw)})")
+        logging.info(f"===> DPID BRUT DEST: '{end_switch_dpid_raw}' (Type: {type(end_switch_dpid_raw)})")
+        logging.info(f"===> PORT BRUT SOURCE: '{start_switch_port_raw}'")
+        logging.info(f"===> PORT BRUT DEST: '{end_switch_port_raw}'")
+
+        if not all([start_switch_dpid_raw, start_switch_port_raw, end_switch_dpid_raw, end_switch_port_raw]):
+            logging.error("Données d'attachement manquantes dans la réponse ODL.")
+            logging.error(f"src_host AP: {src_host.get('attachmentPoint')}")
+            logging.error(f"dst_host AP: {dst_host.get('attachmentPoint')}")
+            raise ValueError("Données d'attachement manquantes.")
+       
+
+        # ===> NORMALISATION <===
+        start_switch_dpid = normalize_dpid(start_switch_dpid_raw)
+        end_switch_dpid = normalize_dpid(end_switch_dpid_raw)
+        start_switch_port = extract_port_number(start_switch_port_raw)
+        end_switch_port = extract_port_number(end_switch_port_raw)
+
+        # ===> LOG APRÈS NORMALISATION <===
+        logging.info(f"===> DPID NORMALISÉ SOURCE: '{start_switch_dpid}'")
+        logging.info(f"===> DPID NORMALISÉ DEST: '{end_switch_dpid}'")
+        logging.info(f"===> PORT NORMALISÉ SOURCE: {start_switch_port}")
+        logging.info(f"===> PORT NORMALISÉ DEST: {end_switch_port}")
+        
+
+        # Vérifier si la normalisation a échoué
+        if start_switch_dpid is None or end_switch_dpid is None:
+           raise ValueError(f"Échec de normalisation des DPIDs bruts: '{start_switch_dpid_raw}', '{end_switch_dpid_raw}'")
         if start_switch_port is None or end_switch_port is None:
-            return jsonify({'error': 'Ports d\'attachement invalides'}), 500
-    except (KeyError, IndexError):
-        return jsonify({'error': 'Informations de connexion des hôtes incomplètes'}), 500
+           raise ValueError(f"Échec d'extraction des numéros de port bruts: '{start_switch_port_raw}', '{end_switch_port_raw}'")
 
-    # ===== ÉTAPE 2: CALCUL DU CHEMIN =====
-    path = find_shortest_path(links, start_switch_dpid, end_switch_dpid)
-    if not path:
-        return jsonify({'error': 'Aucun chemin trouvé entre les switches'}), 404
-    
-    logging.info(f"Chemin calculé pour le tunnel '{data['nom']}': {' -> '.join([p[-4:] for p in path])}")
+    except (KeyError, IndexError, ValueError, AttributeError) as e: # Attraper aussi AttributeError
+         logging.exception(f"Erreur lors de l'extraction/validation des points d'attachement: {e}")
+         logging.error(f"Données hôte source: {src_host}")
+         logging.error(f"Données hôte destination: {dst_host}")
+         return jsonify({'error': f'Infos ODL incomplètes ou inattendues ({type(e).__name__}): {e}'}), 500
+    except Exception as e:
+       logging.exception(f"Erreur inattendue lors de l'extraction: {e}")
+       return jsonify({'error': f'Erreur inattendue: {e}'}), 500
 
-    # ===== ÉTAPE 3: GÉNÉRATION DES RÈGLES DE FLUX =====
-    tunnel_id = random.randint(100, 999)
+    # ===== ÉTAPE 2: GÉNÉRATION DES FLUX SELON LE TYPE =====
+    tunnel_id = random.randint(1000, 9999)
     flows_to_push = []
+    vxlan_interfaces_created = [] # Pour le rollback
+  
+
+
+    # 🛤️ AIGUILLAGE DE LA LOGIQUE
+    if tunnel_type == 'VXLAN':
+        logging.info(f"Début de la création du tunnel VXLAN {tunnel_id}")
+        vni = data['vni']
+        
+        # --- 2A. CRÉATION DES INTERFACES VXLAN ---
+        src_mgmt_ip = sdn.dpid_to_mgmt_ip.get(start_switch_dpid)
+        dst_mgmt_ip = sdn.dpid_to_mgmt_ip.get(end_switch_dpid)
+        if not src_mgmt_ip or not dst_mgmt_ip:
+            return jsonify({'error': 'IPs de management des switches introuvables'}), 500
+
+        try:
+           src_suffix = f"s{int(start_switch_dpid, 16)}"
+           dst_suffix = f"s{int(end_switch_dpid, 16)}"
+        except ValueError:
+             logging.error(f"Impossible de dériver le suffixe depuis les DPIDs: {start_switch_dpid}, {end_switch_dpid}")
+             return jsonify({'error': 'Format DPID invalide pour générer noms VXLAN uniques'}), 500
+
+        vxlan_src_name = f"vxlan{vni}-{tunnel_id}-{src_suffix}"
+        vxlan_dst_name = f"vxlan{vni}-{tunnel_id}-{dst_suffix}"
+        logging.info(f"Noms d'interface uniques générés: '{vxlan_src_name}', '{vxlan_dst_name}'")
+        # ===> FIN MODIFICATION 1 <===
+
+        success_src, resp_src = sdn.create_vxlan_interface(start_switch_dpid, vxlan_src_name, dst_mgmt_ip, vni)
+        if not success_src: return jsonify({'error': f'Échec VXLAN source: {resp_src}'}), 500
+        vxlan_src_ofport = resp_src.get('ofport')
+        vxlan_interfaces_created.append({'dpid': start_switch_dpid, 'name': vxlan_src_name})
+
+        logging.info("⏳ Pause de 3s avant création sur le switch destination...")
+        time.sleep(3)
+        
+        success_dst, resp_dst = sdn.create_vxlan_interface(end_switch_dpid, vxlan_dst_name, src_mgmt_ip, vni)
+        if not success_dst:
+            sdn.delete_vxlan_interface(start_switch_dpid, vxlan_src_name) # Rollback
+            return jsonify({'error': f'Échec VXLAN destination: {resp_dst}'}), 500
+        vxlan_dst_ofport = resp_dst.get('ofport')
+        vxlan_interfaces_created.append({'dpid': end_switch_dpid, 'name': vxlan_dst_name})
+
+        # --- 2B. GÉNÉRATION DES FLUX VXLAN ---
+        # Priorités
+       
+        VXLAN_EXIT_PRIORITY = 30000
+
+        # FLUX ALLER:
+        # Appliquer la sécurité sur le switch source, si autorisé, envoyer vers le port VXLAN
+        for rule in policy.rules:
+            out_port = vxlan_src_ofport if rule.action.upper() in ['ALLOW', 'AUTORISER'] else None
+            priority = SECURITY_PRIORITY_ALLOW if out_port else SECURITY_PRIORITY_DROP
+            flows_to_push.append(create_odl_flow_payload(tunnel_id, start_switch_dpid, f"vxlan-fwd-sec-{rule.id}", priority, start_switch_port, out_port, src_ip, dst_ip, rule))
+        flows_to_push.append(create_odl_flow_payload(tunnel_id, start_switch_dpid, "vxlan-fwd-catchall", SECURITY_PRIORITY_CATCHALL, start_switch_port, None, src_ip, dst_ip))
+        
+        # Sur le switch de destination, le trafic sortant du tunnel est envoyé à l'hôte
+        flows_to_push.append(create_odl_flow_payload(tunnel_id, end_switch_dpid, "vxlan-fwd-exit", VXLAN_EXIT_PRIORITY, vxlan_dst_ofport, end_switch_port, src_ip, dst_ip))
+
+        # FLUX RETOUR (symétrique):
+        for rule in policy.rules:
+            out_port = vxlan_dst_ofport if rule.action.upper() in ['ALLOW', 'AUTORISER'] else None
+            priority = SECURITY_PRIORITY_ALLOW if out_port else SECURITY_PRIORITY_DROP
+            flows_to_push.append(create_odl_flow_payload(tunnel_id, end_switch_dpid, f"vxlan-ret-sec-{rule.id}", priority, end_switch_port, out_port, dst_ip, src_ip, rule))
+        flows_to_push.append(create_odl_flow_payload(tunnel_id, end_switch_dpid, "vxlan-ret-catchall", SECURITY_PRIORITY_CATCHALL, end_switch_port, None, dst_ip, src_ip))
+        
+        flows_to_push.append(create_odl_flow_payload(tunnel_id, start_switch_dpid, "vxlan-ret-exit", VXLAN_EXIT_PRIORITY, vxlan_src_ofport, start_switch_port, dst_ip, src_ip))
+
+    else:
+        # type == 'FLOW_BASED'
+        # ===== LOGIQUE DE CRÉATION DU TUNNEL FLOW-BASED =====
+     logging.info(f"Début de la création du tunnel Flow-Based {tunnel_id}")
+        # ===== ÉTAPE 2: CALCUL DU CHEMIN =====
+     path = find_shortest_path(links, start_switch_dpid, end_switch_dpid)
+     if not path:
+          return jsonify({'error': 'Aucun chemin trouvé entre les switches'}), 404
+      
+     logging.info(f"Chemin calculé pour le tunnel '{data['nom']}': {' -> '.join([p[-4:] for p in path])}")
+
+        # ===== ÉTAPE 3: GÉNÉRATION DES RÈGLES DE FLUX =====
+     tunnel_id = random.randint(100, 999)
+     flows_to_push = []
     
-    # ===== 3A. FLUX ALLER (src -> dst) =====
-    ingress_dpid_fwd = path[0]
-    output_port_fwd = end_switch_port if len(path) == 1 else get_link_port(links, ingress_dpid_fwd, path[1])
+     # ===== 3A. FLUX ALLER (src -> dst) =====
+     ingress_dpid_fwd = path[0]
+     output_port_fwd = end_switch_port if len(path) == 1 else get_link_port(links, ingress_dpid_fwd, path[1])
     
-    if not output_port_fwd:
+     if not output_port_fwd:
         return jsonify({'error': f"Port de connexion introuvable entre {ingress_dpid_fwd[-4:]} et {path[1][-4:]}"}), 500
 
-    # --- Règles de sécurité spécifiques (ALLOW/DENY) ---
-    for rule in policy.rules:
-        action = rule.action.upper()
-        is_allow = action in ['ALLOW', 'AUTORISER']
+     # --- Règles de sécurité spécifiques (ALLOW/DENY) ---
+     for rule in policy.rules:
+         action = rule.action.upper()
+         is_allow = action in ['ALLOW', 'AUTORISER']
         
-        priority = SECURITY_PRIORITY_ALLOW if is_allow else SECURITY_PRIORITY_DROP
-        out_port = output_port_fwd if is_allow else None  # None = DROP
+         priority = SECURITY_PRIORITY_ALLOW if is_allow else SECURITY_PRIORITY_DROP
+         out_port = output_port_fwd if is_allow else None  # None = DROP
         
-        flow_obj = create_odl_flow_payload(
-            tunnel_id=tunnel_id,
-            dpid=ingress_dpid_fwd,
-            name=f"tun{tunnel_id}-fwd-{action.lower()}-{rule.id}",
-            priority=priority,
-            in_port=start_switch_port,
-            out_port=out_port,
-            src_ip=src_ip,
-            dst_ip=dst_ip,
-            rule=rule
-        )
-        flows_to_push.append(flow_obj)
+         flow_obj = create_odl_flow_payload(
+             tunnel_id=tunnel_id,
+             dpid=ingress_dpid_fwd,
+             name=f"tun{tunnel_id}-fwd-{action.lower()}-{rule.id}",
+             priority=priority,
+             in_port=start_switch_port,
+             out_port=out_port,
+             src_ip=src_ip,
+             dst_ip=dst_ip,
+             rule=rule
+         )
+         flows_to_push.append(flow_obj)
     
-    # --- Règle catch-all (par défaut = DROP) ---
-    flows_to_push.append(create_odl_flow_payload(
-        tunnel_id=tunnel_id,
-        dpid=ingress_dpid_fwd,
-        name=f"tun{tunnel_id}-fwd-security-catchall",
-        priority=SECURITY_PRIORITY_CATCHALL,
-        in_port=start_switch_port,
-        out_port=None,  # DROP par défaut
-        src_ip=src_ip,
-        dst_ip=dst_ip
-    ))
+     # --- Règle catch-all (par défaut = DROP) ---
+     flows_to_push.append(create_odl_flow_payload(
+         tunnel_id=tunnel_id,
+         dpid=ingress_dpid_fwd,
+         name=f"tun{tunnel_id}-fwd-security-catchall",
+         priority=SECURITY_PRIORITY_CATCHALL,
+         in_port=start_switch_port,
+         out_port=None,  # DROP par défaut
+         src_ip=src_ip,
+         dst_ip=dst_ip
+     ))
     
-    # --- Règles de routage pour switches intermédiaires/sortie ---
-    if len(path) > 1:
-        for i, current_dpid in enumerate(path[1:], start=1):
-            input_port = get_link_port(links, current_dpid, path[i-1])
-            if not input_port:
-                return jsonify({'error': f"Port d'entrée introuvable sur {current_dpid[-4:]}"}), 500
+     # --- Règles de routage pour switches intermédiaires/sortie ---
+     if len(path) > 1:
+         for i, current_dpid in enumerate(path[1:], start=1):
+             input_port = get_link_port(links, current_dpid, path[i-1])
+             if not input_port:
+                 return jsonify({'error': f"Port d'entrée introuvable sur {current_dpid[-4:]}"}), 500
             
-            # Dernier switch : sortie vers l'hôte
-            if i == len(path) - 1:
-                flow_name = f"tun{tunnel_id}-fwd-out"
-                output_port = end_switch_port
-            # Switches intermédiaires
-            else:
-                output_port = get_link_port(links, current_dpid, path[i+1])
-                if not output_port:
-                    return jsonify({'error': f"Port de sortie introuvable sur {current_dpid[-4:]}"}), 500
-                flow_name = f"tun{tunnel_id}-fwd-mid-{i}"
+             # Dernier switch : sortie vers l'hôte
+             if i == len(path) - 1:
+                 flow_name = f"tun{tunnel_id}-fwd-out"
+                 output_port = end_switch_port
+             # Switches intermédiaires
+             else:
+                 output_port = get_link_port(links, current_dpid, path[i+1])
+                 if not output_port:
+                     return jsonify({'error': f"Port de sortie introuvable sur {current_dpid[-4:]}"}), 500
+                 flow_name = f"tun{tunnel_id}-fwd-mid-{i}"
             
-            flows_to_push.append(create_odl_flow_payload(
-                tunnel_id=tunnel_id,
-                dpid=current_dpid,
-                name=flow_name,
-                priority=ROUTING_PRIORITY,
-                in_port=input_port,
-                out_port=output_port,
-                src_ip=src_ip,
-                dst_ip=dst_ip
-            ))
+             flows_to_push.append(create_odl_flow_payload(
+                 tunnel_id=tunnel_id,
+                 dpid=current_dpid,
+                 name=flow_name,
+                 priority=ROUTING_PRIORITY,
+                 in_port=input_port,
+                 out_port=output_port,
+                 src_ip=src_ip,
+                 dst_ip=dst_ip
+             ))
     
-    # ===== 3B. FLUX RETOUR (dst -> src) =====
-    return_path = list(reversed(path))
-    ingress_dpid_ret = return_path[0]
-    output_port_ret = start_switch_port if len(return_path) == 1 else get_link_port(links, ingress_dpid_ret, return_path[1])
+     # ===== 3B. FLUX RETOUR (dst -> src) =====
+     return_path = list(reversed(path))
+     ingress_dpid_ret = return_path[0]
+     output_port_ret = start_switch_port if len(return_path) == 1 else get_link_port(links, ingress_dpid_ret, return_path[1])
     
-    if not output_port_ret:
-        return jsonify({'error': f"Port de connexion retour introuvable"}), 500
+     if not output_port_ret:
+         return jsonify({'error': f"Port de connexion retour introuvable"}), 500
 
-    # --- Règles de sécurité spécifiques RETOUR ---
-    for rule in policy.rules:
-        action = rule.action.upper()
-        is_allow = action in ['ALLOW', 'AUTORISER']
+     # --- Règles de sécurité spécifiques RETOUR ---
+     for rule in policy.rules:
+         action = rule.action.upper()
+         is_allow = action in ['ALLOW', 'AUTORISER']
         
-        priority = SECURITY_PRIORITY_ALLOW if is_allow else SECURITY_PRIORITY_DROP
-        out_port = output_port_ret if is_allow else None
+         priority = SECURITY_PRIORITY_ALLOW if is_allow else SECURITY_PRIORITY_DROP
+         out_port = output_port_ret if is_allow else None
         
-        flow_obj = create_odl_flow_payload(
-            tunnel_id=tunnel_id,
-            dpid=ingress_dpid_ret,
-            name=f"tun{tunnel_id}-ret-{action.lower()}-{rule.id}",
-            priority=priority,
-            in_port=end_switch_port,
-            out_port=out_port,
-            src_ip=dst_ip,  # IPs inversées
-            dst_ip=src_ip,
-            rule=rule
-        )
-        flows_to_push.append(flow_obj)
+         flow_obj = create_odl_flow_payload(
+             tunnel_id=tunnel_id,
+             dpid=ingress_dpid_ret,
+             name=f"tun{tunnel_id}-ret-{action.lower()}-{rule.id}",
+             priority=priority,
+             in_port=end_switch_port,
+             out_port=out_port,
+             src_ip=dst_ip,  # IPs inversées
+             dst_ip=src_ip,
+             rule=rule
+         )
+         flows_to_push.append(flow_obj)
     
-    # --- Règle catch-all retour ---
-    flows_to_push.append(create_odl_flow_payload(
-        tunnel_id=tunnel_id,
-        dpid=ingress_dpid_ret,
-        name=f"tun{tunnel_id}-ret-deny-default",
-        priority=SECURITY_PRIORITY_CATCHALL,
-        in_port=end_switch_port,
-        out_port=None,
-        src_ip=dst_ip,
-        dst_ip=src_ip
-    ))
+     # --- Règle catch-all retour ---
+     flows_to_push.append(create_odl_flow_payload(
+         tunnel_id=tunnel_id,
+         dpid=ingress_dpid_ret,
+         name=f"tun{tunnel_id}-ret-deny-default",
+         priority=SECURITY_PRIORITY_CATCHALL,
+         in_port=end_switch_port,
+         out_port=None,
+         src_ip=dst_ip,
+         dst_ip=src_ip
+     ))
     
-    # --- Règles de routage retour ---
-    if len(return_path) > 1:
-        for i, current_dpid in enumerate(return_path[1:], start=1):
-            input_port = get_link_port(links, current_dpid, return_path[i-1])
-            if not input_port:
-                return jsonify({'error': f"Port d'entrée retour introuvable"}), 500
+     # --- Règles de routage retour ---
+     if len(return_path) > 1:
+         for i, current_dpid in enumerate(return_path[1:], start=1):
+             input_port = get_link_port(links, current_dpid, return_path[i-1])
+             if not input_port:
+                 return jsonify({'error': f"Port d'entrée retour introuvable"}), 500
             
-            if i == len(return_path) - 1:
-                flow_name = f"tun{tunnel_id}-ret-out"
-                output_port = start_switch_port
-            else:
-                output_port = get_link_port(links, current_dpid, return_path[i+1])
-                if not output_port:
-                    return jsonify({'error': f"Port de sortie retour introuvable"}), 500
-                flow_name = f"tun{tunnel_id}-ret-mid-{i}"
+             if i == len(return_path) - 1:
+                 flow_name = f"tun{tunnel_id}-ret-out"
+                 output_port = start_switch_port
+             else:
+                 output_port = get_link_port(links, current_dpid, return_path[i+1])
+                 if not output_port:
+                     return jsonify({'error': f"Port de sortie retour introuvable"}), 500
+                 flow_name = f"tun{tunnel_id}-ret-mid-{i}"
             
-            flows_to_push.append(create_odl_flow_payload(
-                tunnel_id=tunnel_id,
-                dpid=current_dpid,
-                name=flow_name,
-                priority=ROUTING_PRIORITY,
-                in_port=input_port,
-                out_port=output_port,
-                src_ip=dst_ip,
-                dst_ip=src_ip
-            ))
+             flows_to_push.append(create_odl_flow_payload(
+                 tunnel_id=tunnel_id,
+                 dpid=current_dpid,
+                 name=flow_name,
+                 priority=ROUTING_PRIORITY,
+                 in_port=input_port,
+                 out_port=output_port,
+                 src_ip=dst_ip,
+                 dst_ip=src_ip
+             ))
 
     # ===== ÉTAPE 4: SAUVEGARDE EN BASE DE DONNÉES =====
     src_member = Member.query.filter_by(ip_simulee=src_ip).first()
@@ -833,56 +953,59 @@ def create_tunnel():
             flow_details=flow_obj
         )
         new_tunnel.tunnel_flows.append(tunnel_flow)
-    
+
+    if tunnel_type == 'VXLAN':
+        # Stocker les informations complètes pour faciliter la suppression
+        vxlan_interfaces_created_info = [
+           {'dpid': start_switch_dpid, 'name': vxlan_src_name, 'ofport': vxlan_src_ofport},
+           {'dpid': end_switch_dpid, 'name': vxlan_dst_name, 'ofport': vxlan_dst_ofport}
+        ]
+        new_tunnel.tunnel_flows.append(TunnelFlow(
+            flow_name=f"vxlan-metadata-{tunnel_id}", switch_dpid='metadata',
+            flow_details={'type': 'vxlan_metadata',
+                      'interfaces': vxlan_interfaces_created_info # Contient les noms/ofports uniques
+                         }
+    ))
     try:
         db.session.add(new_tunnel)
         db.session.commit()
     except Exception as e:
         db.session.rollback()
-        logging.error(f"Erreur BDD lors de la création du tunnel: {e}")
-        return jsonify({'error': f"Erreur de base de données : {str(e)}"}), 500
+        # Si la BDD échoue, on nettoie les interfaces VXLAN si elles ont été créées
+        for iface in vxlan_interfaces_created: sdn.delete_vxlan_interface(iface['dpid'], iface['name'])
+        return
 
     # ===== ÉTAPE 5: INSTALLATION DES FLUX SUR ODL =====
     logging.info(f"Installation de {len(flows_to_push)} flux pour le tunnel {tunnel_id}")
     
     pushed_flows = []
     success_overall = True
-    failed_flow_name = None
     
+
     for flow_obj in flows_to_push:
-        success, response = sdn.push_flow(flow_obj)
-        
+        success, _ = sdn.push_flow(flow_obj)
         if success:
-            pushed_flows.append(flow_obj['flow_name'])  # ✅ CORRIGÉ
-            logging.info(f"✓ Flux {flow_obj['flow_name']} installé")
+            pushed_flows.append(flow_obj)
         else:
             success_overall = False
-            failed_flow_name = flow_obj['flow_name']  # ✅ CORRIGÉ
-            logging.error(f"✗ Échec du flux {failed_flow_name}. Réponse: {response}")
             break
 
-    # ===== ÉTAPE 6: FINALISATION =====
+    # ===== FINALISATION =====
     if success_overall:
         new_tunnel.status = 'ACTIVE'
         db.session.commit()
-        log_audit('CREATE_TUNNEL', f'Tunnel "{new_tunnel.nom}" créé avec succès (ODL).', 'TUNNEL', new_tunnel.id)
+        log_audit('CREATE_TUNNEL', f'Tunnel "{new_tunnel.nom}" ({tunnel_type}) créé.', 'TUNNEL', new_tunnel.id)
         return jsonify(new_tunnel.to_dict()), 201
     else:
-        # ROLLBACK: Supprimer les flux déjà installés
-        logging.warning(f"Rollback: suppression de {len(pushed_flows)} flux installés")
-        for flow_name in pushed_flows:
-            flow_obj = next((f for f in flows_to_push if f['flow_name'] == flow_name), None)
-            if flow_obj:
-                sdn.delete_flow(flow_obj)
+        # ROLLBACK COMPLET
+        logging.warning("Échec de l'installation des flux, début du rollback complet...")
+        for flow in pushed_flows: sdn.delete_flow(flow)
+        for iface in vxlan_interfaces_created: sdn.delete_vxlan_interface(iface['dpid'], iface['name'])
         
-        # Supprimer le tunnel de la BDD
         db.session.delete(new_tunnel)
         db.session.commit()
         
-        return jsonify({
-            'error': f"Échec de l'installation du flux '{failed_flow_name}' sur ODL. Rollback effectué."
-        }), 500
-        
+        return jsonify({'error': "Échec de l'installation d'un flux sur ODL. Rollback effectué."}), 500
 
 @api_bp.route('/tunnels/<int:tunnel_id>', methods=['GET'])
 @jwt_required()
@@ -929,43 +1052,70 @@ def delete_tunnel(tunnel_id):
         
         sdn = OpenDaylightController()
         
-        # --- NOUVELLE LOGIQUE DE SUPPRESSION DES FLUX ---
+        # --- MODIFICATION MAJEURE : Logique de suppression VXLAN ---
         
-        # Le tunnel contient la liste des objets TunnelFlow enregistrés lors de la création.
-        # Chaque TunnelFlow.flow_details est le dictionnaire complet que ODL a reçu.
+        flows_to_delete_bdd = tunnel.tunnel_flows
+        vxlan_interfaces_to_delete = [] # Stocker les interfaces à supprimer
+        flows_to_delete_sdn = [] # Stocker les flux réguliers
         
-        flows_to_delete = tunnel.tunnel_flows # SQLAlchemy charge la relation
-        
-        if flows_to_delete:
-            logging.info(f"Tentative de suppression de {len(flows_to_delete)} flux pour le tunnel {tunnel_id}")
+        if flows_to_delete_bdd:
+            logging.info(f"Analyse de {len(flows_to_delete_bdd)} objets pour suppression (tunnel {tunnel_id})")
             
-            # Nous utilisons une boucle sur une COPIE de la liste si possible pour éviter
-            # les erreurs de mutation, bien que ce ne soit pas strictement nécessaire ici.
-            for flow_obj_bdd in list(flows_to_delete): 
-                # Le flow_details contient toutes les métadonnées nécessaires pour delete_flow
-                flow_data_to_send = flow_obj_bdd.flow_details
-                
-                # Supprimer le flux du contrôleur SDN
+            # --- Étape 1: Trier les objets à supprimer ---
+            for flow_obj_bdd in flows_to_delete_bdd:
+                flow_details = flow_obj_bdd.flow_details
+                if flow_details.get('type') == 'vxlan_metadata':
+                    vxlan_interfaces_to_delete.extend(flow_details.get('interfaces', []))
+                else:
+                    flows_to_delete_sdn.append(flow_details)
+            
+            # --- Étape 2: Supprimer les flux de trafic d'abord ---
+            logging.info(f"Suppression de {len(flows_to_delete_sdn)} flux de trafic...")
+            for flow_data_to_send in flows_to_delete_sdn:
+                # S'assurer que l'objet est bien un flux
+                if 'flow_name' not in flow_data_to_send:
+                    logging.warning(f"Objet ignoré (pas un flux): {flow_data_to_send.get('type')}")
+                    continue
+                    
                 success, response = sdn.delete_flow(flow_data_to_send) 
                 
                 if not success:
-                    # Si ODL dit 404 (flux non existant), nous considérons la suppression comme réussie pour le réseau,
-                    # car l'objectif est que le flux ne soit plus là.
-                    if "data-missing" in response or "404" in response:
+                    # Grâce à la Modif 1, 'response' contiendra l'erreur 404
+                    if "data-missing" in str(response) or "404" in str(response) or "not found" in str(response).lower():
                         logging.warning(f"Flux ODL {flow_data_to_send['flow_name']} n'existe plus sur ODL. Suppression BDD continue.")
-                        continue # Passe au flux suivant
+                        continue # C'est OK, le flux est déjà parti
                     else:
+                        # C'est une vraie erreur (ex: ODL déconnecté)
                         logging.error(f"ÉCHEC CRITIQUE de suppression du flux ODL {flow_data_to_send['flow_name']} : {response}")
                         db.session.rollback()
                         return jsonify({'error': f"Échec de la suppression du flux {flow_data_to_send['flow_name']} sur ODL."}), 500
-                
-                # Supprimer l'entrée TunnelFlow de la BDD (automatiquement via cascade)
-                # La cascade "all, delete-orphan" dans VpnTunnel gère cela via la suppression du tunnel.
+
+            # --- Étape 3: Supprimer les interfaces VXLAN (après arrêt du trafic) ---
+            logging.info(f"Suppression de {len(vxlan_interfaces_to_delete)} interfaces VXLAN...")
+            for iface in vxlan_interfaces_to_delete:
+                if 'dpid' in iface and 'name' in iface:
+                    logging.info(f"Suppression de l'interface VXLAN {iface['name']} sur {iface['dpid']}")
+                    success, response = sdn.delete_vxlan_interface(iface['dpid'], iface['name'])
+                    
+                    if not success:
+                        # Gérer les 404 de la même manière
+                        if "data-missing" in str(response) or "404" in str(response) or "not found" in str(response).lower():
+                            logging.warning(f"Interface ODL {iface['name']} n'existe plus sur ODL. Suppression BDD continue.")
+                            continue # C'est OK
+                        else:
+                            logging.error(f"ÉCHEC CRITIQUE de suppression de l'interface VXLAN {iface['name']} : {response}")
+                            db.session.rollback()
+                            return jsonify({'error': f"Échec de la suppression de l'interface {iface['name']} sur ODL."}), 500
+                else:
+                    logging.warning(f"Métadonnée VXLAN malformée, suppression d'interface ignorée: {iface}")
 
         # --- Fin de la suppression SDN ---
+        # Si tout s'est bien passé, supprimer l'objet tunnel de la BDD
+        # (La cascade supprimera les TunnelFlow associés)
         db.session.delete(tunnel)
         db.session.commit()
        
+        # --- FIN DE LA MODIFICATION ---
         
         log_audit(
             action='DELETE_TUNNEL',

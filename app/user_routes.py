@@ -63,6 +63,34 @@ def update_preferences():
 
     return jsonify(user.to_dict()), 200
 
+@user_bp.route('/password', methods=['PUT'])
+@jwt_required()
+def update_password():
+    user_id = int(get_jwt_identity())
+    user = User.query.get(user_id)
+    if not user:
+        return jsonify({"error": "Utilisateur non trouvé"}), 404
+
+    data = request.get_json()
+    current_password = data.get('currentPassword')
+    new_password = data.get('newPassword')
+
+    if not current_password or not new_password:
+        return jsonify({"error": "Mot de passe actuel et nouveau mot de passe requis"}), 400
+
+    # Vérifier le mot de passe actuel
+    # (Note: Assurez-vous que votre modèle User a une méthode 'check_password')
+    if not user.check_password(current_password):
+        return jsonify({"error": "Le mot de passe actuel est incorrect"}), 403
+
+    # Définir le nouveau mot de passe
+    user.set_password(new_password)
+    db.session.commit()
+    
+    log_audit('PASSWORD_UPDATED', f'Le mot de passe de l\'utilisateur "{user.username}" a été mis à jour.')
+    
+    return jsonify({'message': 'Mot de passe mis à jour avec succès'}), 200
+
 @user_bp.route('/avatar', methods=['POST'])
 @jwt_required()
 def upload_avatar():
