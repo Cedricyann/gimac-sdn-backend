@@ -2,3 +2,8 @@
 
 # Ignore the MySQL live data directory
 mysql_data/
+venv/
+__pycache__/
+*.pyc
+node_modules/
+.env
